@@ -1,6 +1,6 @@
 """The vLLM backend's builder + impl driven on CPU (fp32 model, CPU Mojo kernels) with
 hand-built vLLM metadata: ragged mixed batches, decodes first, scattered blocks, padded
-block-table rows, request-state tail slots. Needs vLLM 0.31 importable (no GPU; on a machine with one, CUDA
+block-table rows, request-state tail slots. Needs vLLM 0.31-0.34 importable (no GPU; on a machine with one, CUDA
 is hidden from these tests so the impl allocates its K tail on the CPU like everything else).
 Run: python -m pytest tests/test_vllm_backend_cpu.py -q"""
 import random

@@ -311,7 +311,7 @@ Attention outputs differ slightly across devices: the tensor-core kernel multipl
 - Mojo and MAX from pip (`mojo` < 1.3, `max-core` < 26.8), installed as dependencies.
 - GPU: NVIDIA compute capability 7.5 or newer (tensor cores on 8.0+) and the NVIDIA driver. No CUDA toolkit or
   `nvcc`.
-- vLLM 0.31.x, SGLang 0.5.22, or transformers 5.0 or newer.
+- vLLM 0.31 to 0.34 (0.31 and 0.34 tested; 0.32 and 0.33 untested), SGLang 0.5.22, or transformers 5.0 or newer.
 
 kushkash is not on PyPI; install it from GitHub:
 
@@ -395,7 +395,7 @@ Both buffers come out of the memory vLLM would otherwise give to the KV cache.
 | | |
 |---|---|
 | **Works with** | chunked prefill, prefix caching, preemption, CUDA graphs, `torch.compile`, CPU offloading (below), tensor parallelism ([2 GPUs tested](#tensor-parallelism)), [hybrid models](#hybrid-models-qwen35--36) (Gated DeltaNet + attention), FP8 weights (1.90x the 16-bit cache's throughput on an L4, Qwen2.5-7B; fixed-window measurement), AWQ weights ([quality](#on-awq-4-bit-weights)) |
-| **Needs** | vLLM 0.31.x with its default model runner, an NVIDIA GPU, a decoder-only model whose attention layers use full attention (other layers may be linear attention: [hybrids](#hybrid-models-qwen35--36)), head size 64, 128 or 256, fp16 or bf16 |
+| **Needs** | vLLM 0.31 to 0.34 (0.31 and 0.34 tested) with its default model runner, an NVIDIA GPU, a decoder-only model whose attention layers use full attention (other layers may be linear attention: [hybrids](#hybrid-models-qwen35--36)), head size 64, 128 or 256, fp16 or bf16 |
 | **Refuses to start** (with an error saying why) | speculative decoding, sliding-window attention, ALiBi, logit soft-capping, attention sinks, MLA, cross-layer KV sharing, micro-batching (`--enable-dbo`, `--ubatch-size`) |
 
 **Qwen2.5-*-1M models** carry `dual_chunk_attention_config`, which vLLM 0.31 has no backend for. Drop it by saving

@@ -2,7 +2,7 @@
   - the synthetic step run during vLLM's profiling pass peaks at least as high as any real step, so the KV cache
     vLLM sizes from that pass leaves room for attention's step-sized temporaries (no OOM mid-serve);
   - real steps leave nothing allocated behind; the packed-prefill workspace exists from construction.
-Needs CUDA, vLLM 0.31 (flash-attn for the packed modes) and the Mojo GPU toolchain.
+Needs CUDA, vLLM 0.31-0.34 (flash-attn for the packed modes) and the Mojo GPU toolchain.
 Run: python -m pytest tests/test_vllm_memory_gpu.py -q"""
 from types import SimpleNamespace
 

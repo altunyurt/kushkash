@@ -1,4 +1,4 @@
-"""vLLM end-to-end with the kushkash backend (NVIDIA GPU, vLLM 0.31.x, `pip install -e .`
+"""vLLM end-to-end with the kushkash backend (NVIDIA GPU, vLLM 0.31 to 0.34, `pip install -e .`
 so the plugin entry point is registered). Each config runs in a fresh process.
 Run: python -m pytest tests/test_vllm_gpu.py -q -s
 Model override: KUSHKASH_TEST_MODEL (default Qwen/Qwen2.5-1.5B-Instruct)."""

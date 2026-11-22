@@ -1,4 +1,4 @@
-"""kushkash attention backend for vLLM 0.31.x (model runner V2).
+"""kushkash attention backend for vLLM 0.31 to 0.34 (model runner V2).
 
 KV cache: the per-layer tensor vLLM allocates is [blocks, Hkv, 32, C] with layout LBHNC, so
 the 32 tokens of one (block, kv head) are one contiguous record of 32*C bytes: exactly a

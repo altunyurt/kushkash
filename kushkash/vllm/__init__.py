@@ -1,4 +1,4 @@
-"""vLLM integration (vLLM 0.31.x, model runner V2, NVIDIA GPUs).
+"""vLLM integration (vLLM 0.31 to 0.34, model runner V2, NVIDIA GPUs).
 
     pip install kushkash            # registers the plugin entry point
     vllm serve <model> --attention-backend CUSTOM          # KUSHKASH_BITS=4 (default) or 8
@@ -20,7 +20,7 @@ def register() -> None:
 
 
 def patch_hybrid_req_idx() -> bool:
-    """vLLM 0.31's model runner V2 builds attention metadata for hybrid (Mamba / linear-attention) models in
+    """vLLM 0.31-0.34's model runner V2 builds attention metadata for hybrid (Mamba / linear-attention) models in
     MambaHybridModelState.prepare_attn, which, unlike the default model state, does not pass req_idx (the
     request-state index of each batch row). kushkash keys its per-request K tail on it. Pass it the way the
     default model state does (input_batch.idx_mapping_np). Returns True when the patch is (already) in place;

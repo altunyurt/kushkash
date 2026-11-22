@@ -1,6 +1,6 @@
-"""Hybrid (Mamba / linear-attention) models in vLLM 0.31's model runner V2: MambaHybridModelState builds the
+"""Hybrid (Mamba / linear-attention) models in vLLM 0.31-0.34's model runner V2: MambaHybridModelState builds the
 attention metadata without req_idx, which the kushkash builder needs (its per-request K tail slot).
-kushkash.vllm.patch_hybrid_req_idx passes it. Needs vLLM 0.31 importable (no GPU).
+kushkash.vllm.patch_hybrid_req_idx passes it. Needs vLLM 0.31-0.34 importable (no GPU).
 Run: python -m pytest tests/test_vllm_hybrid_cpu.py -q"""
 import inspect
 from types import SimpleNamespace
