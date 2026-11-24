@@ -85,16 +85,28 @@ def test_rotate_rounds_once_gpu():
 
 
 def test_rotated_cache_gpu_matches_cpu():
-    """Rotation on: GPU and CPU attention agree (pages may differ in rare rounding flips, the outputs must not)."""
+    """Rotation on: GPU and CPU agree. Checked in three parts, because the two devices quantize separately: the
+    rotation rounds differently, so a few 4-bit codes flip (1-12 bytes of 75,776 over 50 seeds on an A100), and
+    one flip on an outlier channel moves the output by up to ~5e-3 (an unseeded run failed the old single 3e-3
+    bar at 5.6e-3). 1) the kernel: CPU attention over the GPU's own pages must match the GPU's output (max 6.1e-4
+    over 50 seeds); 2) the write path: pages may differ only in rare flips; 3) end to end, a coarse guard."""
+    torch.manual_seed(0)
     B, H, G, D, T = 2, 2, 4, 128, 3 * PAGE + 5
     K, V, q = torch.randn(B, H, T, D) * 2, torch.randn(B, H, T, D), torch.randn(B, H * G, D)
     K[..., 1] += 50
-    outs = []
+    c = {}
     for dev in ("cpu", "cuda"):
-        c = kk.KushCache(1, H, H * G, D, batch_size=B, bits=4, device=dev, dtype=torch.float32, rotate=True)
-        c.write(0, K.to(dev), V.to(dev))
-        outs.append(c.attend(0, q.to(dev)).cpu())
-    assert (outs[0] - outs[1]).norm() / outs[0].norm() < 3e-3
+        c[dev] = kk.KushCache(1, H, H * G, D, batch_size=B, bits=4, device=dev, dtype=torch.float32, rotate=True)
+        c[dev].write(0, K.to(dev), V.to(dev))
+    out_cpu, out_gpu = c["cpu"].attend(0, q), c["cuda"].attend(0, q.cuda()).cpu()
+    pages_gpu = c["cuda"].pool.cpu()
+    flips = int((pages_gpu != c["cpu"].pool).sum())
+    assert flips <= 64, flips                                    # 0.08% of the pool's bytes
+    assert (out_cpu - out_gpu).norm() / out_cpu.norm() < 1e-2
+    c["cpu"].pool.copy_(pages_gpu)
+    c["cpu"].tail_k.copy_(c["cuda"].tail_k.cpu())
+    same = c["cpu"].attend(0, q)
+    assert (same - out_gpu).norm() / same.norm() < 3e-3
 
 
 def test_split_k_long_context():
