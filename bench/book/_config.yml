@@ -1,0 +1,8 @@
+title: kushkash benchmark book
+author: kushkash
+execute:
+  execute_notebooks: "off"      # run the notebooks on a GPU machine; the book only renders them
+repository:
+  url: https://github.com/altunyurt/kushkash
+html:
+  use_repository_button: true

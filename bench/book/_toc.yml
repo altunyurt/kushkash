@@ -1,0 +1,16 @@
+format: jb-book
+root: intro
+chapters:
+- file: 00_setup
+- file: 01_tests
+- file: 02_capacity
+- file: 03_quality
+- file: 04_throughput
+- file: 05_long_context
+- file: 06_under_load
+- file: 07_ram_tier
+- file: 08_hybrid
+- file: 09_rag
+- file: 10_compatibility
+- file: 11_large_model
+- file: 12_scorecard

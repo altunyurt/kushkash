@@ -4,3 +4,6 @@ __pycache__/
 *.orig
 *.rej
 /*.patch
+# benchmark book: results live outside the repository; rendered book
+kk_results/
+bench/book/_build/
