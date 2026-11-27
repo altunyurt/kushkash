@@ -525,12 +525,12 @@ def rel_quarters(d, model):
     if "auto" not in r or "kush4" not in r:
         return None
     nb, nk = r["auto"]["nll"].astype(np.float64), r["kush4"]["nll"].astype(np.float64)
-    n = min(len(nb), len(nk)); keep = np.isfinite(nb[:n]).all(axis=1); nb, nk = nb[:n][keep], nk[:n][keep]
+    n = min(len(nb), len(nk)); keep = Q.finite_windows(nb[:n]); nb, nk = nb[:n][keep], nk[:n][keep]
     q = nb.shape[1] // 4
     quart = [100 * (np.exp(nk[:, i * q:(i + 1) * q].mean() - nb[:, i * q:(i + 1) * q].mean()) - 1) for i in range(4)]
     c = Q.compare(r["auto"], r["kush4"])
     return {"whole": 100 * c["dppl"] / np.exp(nb.mean()), "quarters": quart, "dppl": c["dppl"], "ci": c["dppl_ci"],
-            "n": int(keep.sum())}
+            "n": int(keep.sum()), "dropped": int((~keep).sum())}
 
 def niah(d, model):
     p = Path(d) / slug(model)
@@ -542,7 +542,8 @@ def niah(d, model):
 
 lq = rel_quarters(D / "q_long", M)
 if lq:
-    show([{"window": "32k", "windows": lq["n"], "Δppl [95% CI]": f"{lq['dppl']:+.4f} [{lq['ci'][0]:+.4f}, {lq['ci'][1]:+.4f}]",
+    dropped = f" ({lq['dropped']} dropped: 16-bit scores not finite)" if lq["dropped"] else ""
+    show([{"window": "32k", "windows": f"{lq['n']}{dropped}", "Δppl [95% CI]": f"{lq['dppl']:+.4f} [{lq['ci'][0]:+.4f}, {lq['ci'][1]:+.4f}]",
            "relative": f"{lq['whole']:+.3f}%", **{f"quarter {i + 1}": f"{v:+.3f}%" for i, v in enumerate(lq["quarters"])}}])
 gate("L1", "05", "32k relative Δppl, whole window (README +0.06%)", "<= +0.20%",
      "not run" if not lq else f"{lq['whole']:+.3f}%", None if not lq else lq["whole"] <= 0.20)
@@ -575,8 +576,15 @@ CH["06_under_load"] = chapter(r"""# 06 · Quality under serving load
 
 | Gate | Claim (README section 4) | Bar |
 |---|---|---|
-| U1 | perplexity does not change with load: kush4 −0.0002 [−0.0055, +0.0057] | CI includes 0, or \|Δ\| <= 0.002 |
+| U1 | unchanged under load: kush4 −0.0002 (L4), +0.0007 (A100) | CI includes 0, or \|Δ\| <= 0.002 |
 | U2 | a lone run is deterministic | alone == alone2 for auto and kush4 |
+| U3 | (calculated) how much of each 256-token step the scored window gets | INFO |
+
+**A FAIL of U1 can be the documented effect, not a bug** (README section 4, *Under serving load*): kushkash's larger
+cache holds more background requests; their decode tokens share each 256-token step, so the scored window is
+prefilled in smaller chunks and reads more of its history from the 4-bit cache. On an RTX PRO 6000 (vLLM 0.34):
+background 118 vs 27, window ~138 of 256 tokens per step, kush4 +0.0071 [+0.0036, +0.0105]; idle 128-token chunks
+alone gave +0.0043. U3 shows the same numbers for this run. The bar stays as set; the README carries the explanation.
 
 - The background fills the whole KV cache. On a large GPU that is thousands of requests, so `LOAD_MEM` sizes the
   engine to about the README's L4 case: weights (~15.2 GiB for Qwen2.5-7B bf16) + about 6 GiB of KV and activations
@@ -603,8 +611,17 @@ show([{k: v for k, v in r.items() if k != "_s"} for r in rows])
 k = next((r for r in rows if r["kv"] == "kush4"), None)
 if k:
     s = k["_s"]
-    gate("U1", "06", "kush4 perplexity under load (README −0.0002)", "CI includes 0 or |Δ| <= 0.002",
-         f"{s['dppl']:+.5f} [{s['ci'][0]:+.5f}, {s['ci'][1]:+.5f}]", (s["ci"][0] <= 0 <= s["ci"][1]) or abs(s["dppl"]) <= 0.002)
+    bg = {r["kv"]: r["background requests"] for r in rows}
+    ok = (s["ci"][0] <= 0 <= s["ci"][1]) or abs(s["dppl"]) <= 0.002
+    more = bg.get("kush4") and bg.get("auto") and bg["kush4"] > 2 * bg["auto"]
+    gate("U1", "06", "kush4 perplexity under load (README: L4 −0.0002; RTX PRO 6000 +0.0071, step size)",
+         "CI includes 0 or |Δ| <= 0.002", f"{s['dppl']:+.5f} [{s['ci'][0]:+.5f}, {s['ci'][1]:+.5f}]", ok,
+         "" if ok or not more else f"kush4 ran next to {bg['kush4']} requests (auto {bg['auto']}): smaller prefill "
+         "chunks, the README's documented effect (U3)")
+    bt = json.loads((p / "kush4.json").read_text()).get("batched_tokens", 256) if (p / "kush4.json").exists() else 256
+    share = {kv: max(64, bt - n) for kv, n in bg.items() if n is not None}             # calculated, as ppl_load does
+    gate("U3", "06", f"scored window's tokens per {bt}-token step under load (calculated)", "INFO",
+         ", ".join(f"{kv} ~{v} (background {bg[kv]})" for kv, v in share.items()) or "not run", "INFO")
 else:
     gate("U1", "06", "kush4 perplexity under load", "CI includes 0 or |Δ| <= 0.002", "not run", None)
 gate("U2", "06", "lone runs deterministic", "alone == alone2, auto and kush4",
@@ -1188,7 +1205,7 @@ Runs are resumable: finished results are kept and skipped (`KK_RERUN=1` redoes t
 | faster than `int4_per_token_head` (1.62x) | 04 | >= 1.2x |
 | no growth with context to 32k / 128k | 05 | <= +0.20% / +0.25% relative |
 | retrieval unchanged (needles with look-alikes) | 05 | kush4 >= auto − 1 |
-| perplexity unchanged under load | 06 | CI includes 0 or \|Δ\| <= 0.002 |
+| perplexity unchanged under load (L4, A100; +0.1% with small shared steps) | 06 | CI includes 0 or \|Δ\| <= 0.002 |
 | RAM tier: revisit TTFT 0.137 s vs 3.81 s | 07 | <= 0.5x |
 | hybrids: Δppl +0.005, prefix caching 10/10 | 08 | CI upper <= +0.02; P1-P3 PASS |
 | RAG under load (not in README; G4 runs) | 09 | >= 1.10x req/s, <= 2 confident answers lost |

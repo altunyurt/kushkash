@@ -136,6 +136,12 @@ def boot_mean_ci(x, B: int = 10000, seed: int = 0, alpha: float = 0.05):
     return float(np.quantile(m, alpha / 2)), float(np.quantile(m, 1 - alpha / 2))
 
 
+def finite_windows(nll):
+    """Windows (rows) the base cache scored with every token finite: the only ones compared (see compare)."""
+    import numpy as np
+    return np.isfinite(nll).all(axis=1)
+
+
 def compare(base: dict, row: dict, B: int = 10000) -> dict:
     """Paired comparison of one kv row against the auto row (arrays from the .npz files).
     Windows the base cache itself scored as non-finite (e.g. fp16 overflow in the model) are dropped from both rows
@@ -145,7 +151,9 @@ def compare(base: dict, row: dict, B: int = 10000) -> dict:
     if "nll" in base and "nll" in row:
         n = min(len(base["nll"]), len(row["nll"]))
         nb, nk = base["nll"][:n].astype(np.float64), row["nll"][:n].astype(np.float64)
-        keep = np.isfinite(nb).all(axis=1)
+        keep = finite_windows(nb)
+        out.update(windows=int(keep.sum()), windows_total=n, dropped=int((~keep).sum()))
+    if "nll" in base and "nll" in row and keep.any():          # no finite window left: no perplexity numbers at all
         nb, nk = nb[keep], nk[keep]
         ppl_b = math.exp(nb.mean())
         dw = (nk - nb).mean(axis=1)                       # per-window mean NLL delta (windows are the unit)
@@ -155,8 +163,7 @@ def compare(base: dict, row: dict, B: int = 10000) -> dict:
         out.update(ppl=math.exp(nk.mean()), dppl=ppl_b * (math.exp(dw.mean()) - 1),
                    dppl_ci=(ppl_b * (math.exp(lo) - 1), ppl_b * (math.exp(hi) - 1)),
                    dppl_late=ppl_b * (math.exp(dw_late.mean()) - 1),
-                   agree=float((row["top1"][:n][keep] == base["top1"][:n][keep]).mean()), windows=int(keep.sum()),
-                   dropped=int((~keep).sum()))
+                   agree=float((row["top1"][:n][keep] == base["top1"][:n][keep]).mean()))
     if "gsm8k" in base and "gsm8k" in row:
         n = min(len(base["gsm8k"]), len(row["gsm8k"]))
         cb, ck = base["gsm8k"][:n].astype(bool), row["gsm8k"][:n].astype(bool)

@@ -429,3 +429,12 @@ def test_compare_drops_windows_the_base_cannot_score():
     nk2[3, 5] = 1.0; nk2[6, 0] = np.inf                       # only the format: kept, result not finite
     c2 = q.compare({"nll": nb2, "top1": top}, {"nll": nk2, "top1": top}, B=200)
     assert c2["dropped"] == 0 and not np.isfinite(c2["dppl"])
+
+
+def test_compare_with_no_finite_window_gives_no_perplexity():
+    import numpy as np
+    import quality as q
+    nb = np.full((3, 8), np.inf)
+    top = np.zeros((3, 8), np.int32)
+    c = q.compare({"nll": nb, "top1": top}, {"nll": nb + 0, "top1": top}, B=50)
+    assert c == {"windows": 0, "windows_total": 3, "dropped": 3}

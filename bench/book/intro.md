@@ -48,7 +48,7 @@ Runs are resumable: finished results are kept and skipped (`KK_RERUN=1` redoes t
 | faster than `int4_per_token_head` (1.62x) | 04 | >= 1.2x |
 | no growth with context to 32k / 128k | 05 | <= +0.20% / +0.25% relative |
 | retrieval unchanged (needles with look-alikes) | 05 | kush4 >= auto − 1 |
-| perplexity unchanged under load | 06 | CI includes 0 or \|Δ\| <= 0.002 |
+| perplexity unchanged under load (L4, A100; +0.1% with small shared steps) | 06 | CI includes 0 or \|Δ\| <= 0.002 |
 | RAM tier: revisit TTFT 0.137 s vs 3.81 s | 07 | <= 0.5x |
 | hybrids: Δppl +0.005, prefix caching 10/10 | 08 | CI upper <= +0.02; P1-P3 PASS |
 | RAG under load (not in README; G4 runs) | 09 | >= 1.10x req/s, <= 2 confident answers lost |
