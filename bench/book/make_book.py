@@ -599,6 +599,18 @@ D = outdir("06_under_load")
 bench("ppl_load.py", f"--kv auto,kush4 --mem {LOAD_MEM} --out-dir {D / 'pplload'}")"""),
     (C, r"""import numpy as np
 import ppl_load as PL
+
+
+def u1_note(bg_auto, bg_kush4):                     # why a U1 FAIL happened, as far as the counts tell
+    if not bg_auto or not bg_kush4:
+        return "background counts not recorded for this run: rerun chapter 06 to see whether step size explains it"
+    if bg_kush4 > 2 * bg_auto:
+        return (f"kush4 ran next to {bg_kush4} requests (auto {bg_auto}): smaller prefill chunks, the README's "
+                "documented effect (U3)")
+    return (f"kush4 background {bg_kush4} vs auto {bg_auto}: not much larger, so the step-size explanation may not "
+            "apply; investigate (U3)")
+
+
 p = D / "pplload" / slug("Qwen/Qwen2.5-7B-Instruct")
 R = {kv: dict(np.load(p / f"{kv}.npz")) for kv in ("auto", "kush4") if (p / f"{kv}.npz").exists()}
 rows = []
@@ -615,12 +627,9 @@ if k:
     s = k["_s"]
     bg = {r["kv"]: r["background requests"] for r in rows}
     ok = (s["ci"][0] <= 0 <= s["ci"][1]) or abs(s["dppl"]) <= 0.002
-    more = bg.get("kush4") and bg.get("auto") and bg["kush4"] > 2 * bg["auto"]
     gate("U1", "06", "kush4 perplexity under load (README: L4 −0.0002; RTX PRO 6000 +0.0071, step size)",
          "CI includes 0 or |Δ| <= 0.002", f"{s['dppl']:+.5f} [{s['ci'][0]:+.5f}, {s['ci'][1]:+.5f}]", ok,
-         "" if ok else f"kush4 ran next to {bg['kush4']} requests (auto {bg['auto']}): smaller prefill chunks, the "
-         "README's documented effect (U3)" if more else "background not much larger than auto's: the step-size "
-         "explanation may not apply; investigate (U3)")
+         "" if ok else u1_note(bg.get("auto"), bg.get("kush4")))
     bt = json.loads((p / "kush4.json").read_text()).get("batched_tokens", 256) if (p / "kush4.json").exists() else 256
     share = {kv: max(64, bt - n) for kv, n in bg.items() if n is not None}             # calculated, as ppl_load does
     gate("U3", "06", f"scored window's tokens per {bt}-token step under load (calculated)", "INFO",

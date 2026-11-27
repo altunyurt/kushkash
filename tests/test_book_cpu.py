@@ -191,3 +191,14 @@ def test_chapters_run_on_made_up_results(tmp_path, monkeypatch):
     assert st["11.B0"] == "INFO" and "Qwen2.5-72B-Instruct on 1 GPU" in g["11.B0"]["measured"]
     assert st["06.U3"] == "INFO" and st["05.L1"] == "PASS"
     assert (R / "scorecard.md").exists() and "| PASS | C1 |" in (R / "scorecard.md").read_text()
+
+
+def test_u1_note_branches():
+    """A U1 FAIL names its cause only as far as the background counts show it."""
+    cell = next(c.source for c in code_cells(BOOK / "06_under_load.ipynb") if "def u1_note" in c.source)
+    ns = {}
+    exec(cell[cell.index("def u1_note"):cell.index("\n\n\np = ")], ns)
+    note = ns["u1_note"]
+    assert "not recorded" in note(None, 118) and "not recorded" in note(27, 0)
+    assert "documented effect" in note(27, 118)
+    assert "may not apply" in note(27, 40)
