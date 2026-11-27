@@ -189,4 +189,5 @@ def test_chapters_run_on_made_up_results(tmp_path, monkeypatch):
     assert st["02.C1"] == "PASS" and st["03.Q4"] == "PASS" and st["04.T1"] == "PASS"
     assert st["09.G4"] == "PASS" and "confident lost" in g["09.G4"]["measured"] and st["09.G4t"] == "INFO"
     assert st["11.B0"] == "INFO" and "Qwen2.5-72B-Instruct on 1 GPU" in g["11.B0"]["measured"]
+    assert st["06.U3"] == "INFO" and st["05.L1"] == "PASS"
     assert (R / "scorecard.md").exists() and "| PASS | C1 |" in (R / "scorecard.md").read_text()

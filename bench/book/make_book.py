@@ -526,6 +526,8 @@ def rel_quarters(d, model):
         return None
     nb, nk = r["auto"]["nll"].astype(np.float64), r["kush4"]["nll"].astype(np.float64)
     n = min(len(nb), len(nk)); keep = Q.finite_windows(nb[:n]); nb, nk = nb[:n][keep], nk[:n][keep]
+    if not keep.any():                      # the 16-bit run scored no window finite: nothing to compare
+        return None
     q = nb.shape[1] // 4
     quart = [100 * (np.exp(nk[:, i * q:(i + 1) * q].mean() - nb[:, i * q:(i + 1) * q].mean()) - 1) for i in range(4)]
     c = Q.compare(r["auto"], r["kush4"])
@@ -616,8 +618,9 @@ if k:
     more = bg.get("kush4") and bg.get("auto") and bg["kush4"] > 2 * bg["auto"]
     gate("U1", "06", "kush4 perplexity under load (README: L4 −0.0002; RTX PRO 6000 +0.0071, step size)",
          "CI includes 0 or |Δ| <= 0.002", f"{s['dppl']:+.5f} [{s['ci'][0]:+.5f}, {s['ci'][1]:+.5f}]", ok,
-         "" if ok or not more else f"kush4 ran next to {bg['kush4']} requests (auto {bg['auto']}): smaller prefill "
-         "chunks, the README's documented effect (U3)")
+         "" if ok else f"kush4 ran next to {bg['kush4']} requests (auto {bg['auto']}): smaller prefill chunks, the "
+         "README's documented effect (U3)" if more else "background not much larger than auto's: the step-size "
+         "explanation may not apply; investigate (U3)")
     bt = json.loads((p / "kush4.json").read_text()).get("batched_tokens", 256) if (p / "kush4.json").exists() else 256
     share = {kv: max(64, bt - n) for kv, n in bg.items() if n is not None}             # calculated, as ppl_load does
     gate("U3", "06", f"scored window's tokens per {bt}-token step under load (calculated)", "INFO",
@@ -1102,7 +1105,8 @@ if LM:
     gate("B4", "11", "kush4 Δppl", "<= +0.02, CI upper <= +0.03",
          "not run" if "dppl" not in c else f"{c['dppl']:+.4f} [{c['dppl_ci'][0]:+.4f}, {c['dppl_ci'][1]:+.4f}]",
          None if "dppl" not in c else (c["dppl"] <= 0.02 and c["dppl_ci"][1] <= 0.03),
-         f"{c['windows']} windows; {c['dropped']} dropped: the 16-bit cache's own scores are not finite there"
+         f"{c['windows']} of {c['windows_total']} windows; {c['dropped']} dropped: the 16-bit cache's own scores "
+         "are not finite there"
          if c.get("dropped") else "")
     tr = ratio(tp.get("kush4", {}).get("throughput_out_tok_s"), tp.get("auto", {}).get("throughput_out_tok_s"))
     gate("B5", "11", "throughput kush4 vs auto, 2k + 2k", "INFO (no README number)",
