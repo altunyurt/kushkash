@@ -224,9 +224,15 @@ The one flip is the prompt bf16 was least sure of, and the only retrieval miss k
 | Change [95% CI] | −0.00001 | −0.0002 [−0.0055, +0.0057] | +0.00003 | +0.0012 [−0.0003, +0.0025] |
 | Tokens whose score changed | 0.2% | 94.9% | — | — |
 
-- Perplexity does not change with load. At 128k load adds about +0.01% to kushkash int4's +0.10%, evenly along the
-  book. That missed the bar set before the run (≤ 0.001); two identical busy runs differed by 0.0017, so the bar was
-  below the noise.
+- On the L4 and an A100 (+0.0007 [−0.0047, +0.0059]) perplexity does not change with load. At 128k load adds about
+  +0.01% to kushkash int4's +0.10%, evenly along the book. That missed the bar set before the run (≤ 0.001); two
+  identical busy runs differed by 0.0017, so the bar was below the noise.
+- **On an RTX PRO 6000 (vLLM 0.34) it did: kushkash int4 +0.0071 [+0.0036, +0.0105]**, about +0.1%. With this
+  benchmark's 256-token steps, kushkash's larger cache held 118 background requests (bf16: 27); their decode tokens
+  left each scored window about 138 tokens of a step (calculated), so its prefill chunks were smaller and more of
+  its history was read from the 4-bit cache. Measured on its own on an idle server: 128-token chunks raise kushkash
+  int4's Δppl from +0.0048 to +0.0091 (+0.0043), inside that interval. Larger steps
+  (`--max-num-batched-tokens`) give larger chunks.
 
 Single tokens do move with load, with either cache. Two things move them (each measured on its own, perplexity
 unchanged every time):
