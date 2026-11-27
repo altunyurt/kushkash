@@ -11,7 +11,8 @@ Each (cache type, offload) runs in its own process with prefix caching on and a 
                greedy text must match the first pass.
   2. continue: turn 1 generates --cont-out tokens -> GPU flushed -> turn 2 = turn-1 ids + generated ids + a new
                question. RAM hits past the turn-1 prompt = pages written by the decode path, stored and restored.
-               Needs offload_prompt_only=False (vLLM 0.31 defaults to True; set here unless --prompt-only).
+               Needs offload_prompt_only=False (vLLM 0.31 defaults to True, checked on 0.31 only; set here unless
+               --prompt-only).
   3. preempt : --preempt-demand x the GPU cache in concurrent requests ("write the pass key, then count from 1")
                -> preemptions. Resumed requests get their full pages back from the GPU prefix cache or RAM; the
                partial page (kushkash's exact K tail) is recomputed by vLLM.
@@ -36,6 +37,7 @@ CHILD = r'''
 import json, math, os, random, sys, time
 a = json.loads(sys.argv[1])
 try:                                                    # vLLM 0.31 in notebooks: io.UnsupportedOperation: fileno
+    # (checked on 0.31 only)
     sys.stdout.fileno()
 except Exception:
     sys.stdout.fileno = lambda: 1
@@ -49,8 +51,9 @@ if a["kind"].startswith("kush"):
 if a["offload_gib"]:
     extra["kv_offloading_size"] = a["offload_gib"]
     extra["kv_offloading_backend"] = "native"
-    # vLLM 0.31 default offload_prompt_only=True (v1/kv_offload/base.py): generated tokens are never offloaded,
-    # so a later turn or a preempted request recomputes them. Off here so the decode-written pages are tested.
+    # vLLM 0.31 default offload_prompt_only=True (v1/kv_offload/base.py; checked on 0.31 only): generated tokens
+    # are never offloaded, so a later turn or a preempted request recomputes them. Off here so the decode-written
+    # pages are tested.
     extra["kv_transfer_config"] = {"kv_connector_extra_config": {"offload_prompt_only": a["prompt_only"]}}
 llm = LLM(model=a["model"], max_model_len=a["max_len"], kv_cache_memory_bytes=int(a["kv_gib"] * 2**30),
           enforce_eager=a["eager"], seed=0, enable_prefix_caching=True, enable_chunked_prefill=True,

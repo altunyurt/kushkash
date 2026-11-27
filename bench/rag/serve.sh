@@ -30,7 +30,7 @@ case "$KV" in
   *) echo "usage: $0 kush4|kush8|auto" >&2; exit 2 ;;
 esac
 
-[[ -n "${KV_GIB:-}" ]]   && args+=(--kv-cache-memory "$(python3 -c "print(int(${KV_GIB} * 2**30))")")
+[[ -n "${KV_GIB:-}" ]]   && args+=(--kv-cache-memory-bytes "$(python3 -c "print(int(${KV_GIB} * 2**30))")")
 [[ -n "${RAM_GIB:-}" ]]  && args+=(--kv-offloading-size "$RAM_GIB")
 [[ -n "${MAX_SEQS:-}" ]] && args+=(--max-num-seqs "$MAX_SEQS")
 # shellcheck disable=SC2206

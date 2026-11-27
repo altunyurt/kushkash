@@ -362,6 +362,9 @@ llm = LLM(model="Qwen/Qwen2.5-7B-Instruct", attention_backend="CUSTOM")
   included) ÷ (prompt + output tokens). Without a cap, vLLM admits more than fit, then pauses and redoes work.
 - **Size memory with `--gpu-memory-utilization`**, not `--kv-cache-memory-bytes`: kushkash's buffers are set up
   before vLLM measures memory, so vLLM plans around them. With `--kv-cache-memory-bytes`, leave about 1 GiB free.
+- **Comparing cache formats? Pin the budget** (`--kv-cache-memory-bytes`, same value for each). On vLLM 0.34 the
+  capacity vLLM plans under `--gpu-memory-utilization` sometimes comes out about 0.5 GiB lower from one start to the
+  next, for every format (seen on an L4; cause unknown): runs started in different states compare unfairly.
 
 ### Memory kushkash reserves
 
@@ -398,10 +401,11 @@ Both buffers come out of the memory vLLM would otherwise give to the KV cache.
 | **Needs** | vLLM 0.31 to 0.34 with its default model runner, an NVIDIA GPU, a decoder-only model whose attention layers use full attention (other layers may be linear attention: [hybrids](#hybrid-models-qwen35--36)), head size 64, 128 or 256, fp16 or bf16 |
 | **Refuses to start** (with an error saying why) | speculative decoding, sliding-window attention, ALiBi, logit soft-capping, attention sinks, MLA, cross-layer KV sharing, micro-batching (`--enable-dbo`, `--ubatch-size`) |
 
-**Qwen2.5-*-1M models** carry `dual_chunk_attention_config`, which vLLM 0.31 has no backend for. Drop it by saving
-the model's `config.json` without that key and passing `--hf-config-path` (weights still load from the model); the
-model then uses plain RoPE, which Qwen documents as accurate to 262,144 tokens. `bench/quality.py` and
-`bench/niah.py` do this for you. (`--hf-overrides '{"dual_chunk_attention_config": null}'` fails with a `TypeError`.)
+**Qwen2.5-*-1M models** carry `dual_chunk_attention_config`, which vLLM 0.31 has no backend for (later versions
+not checked). Drop it by saving the model's `config.json` without that key and passing `--hf-config-path` (weights
+still load from the model); the model then uses plain RoPE, which Qwen documents as accurate to 262,144 tokens.
+`bench/quality.py` and `bench/niah.py` do this for you. (`--hf-overrides '{"dual_chunk_attention_config": null}'`
+fails with a `TypeError`.)
 
 ```bash
 python -c "import json, os; from huggingface_hub import hf_hub_download as get

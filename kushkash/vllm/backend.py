@@ -30,6 +30,7 @@ request-state index (req_idx).
 from __future__ import annotations
 
 import os
+import warnings
 import sys
 from dataclasses import dataclass
 from typing import ClassVar
@@ -331,11 +332,19 @@ class KushAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        """Pages are kushkash records: C = record bytes / 32 tokens per (block, head)."""
+        """Pages are kushkash records: C = record bytes / 32 tokens per (block, head). A spec that already carries
+        a size (this method ran before) must carry exactly this one: any other value would lay pages out wrong."""
+        want = record_bytes(spec.head_size, _bits()) // PAGE
         if spec.state_content_bytes is not None:
+            if spec.state_content_bytes != want:
+                # refusing is the safe side: pages sized for another format would put kushkash records at the
+                # wrong offsets (silently wrong attention), not merely leave the cache uncompressed
+                raise ValueError(f"kushkash: the KV spec already sets {spec.state_content_bytes} bytes per token; "
+                                 f"kushkash pages need {want} (KUSHKASH_BITS={_bits()}, head size {spec.head_size}). "
+                                 "This vLLM sizes KV pages itself in a way kushkash does not support yet.")
             return spec
         from dataclasses import replace
-        return replace(spec, state_content_bytes=record_bytes(spec.head_size, _bits()) // PAGE)
+        return replace(spec, state_content_bytes=want)
 
     @classmethod
     def supported_kv_cache_layouts(cls):
@@ -505,18 +514,23 @@ class KushMetadataBuilder(AttentionMetadataBuilder[KushMetadata]):
         mc = getattr(vllm_config, "model_config", None)
         mdt, max_len = getattr(mc, "dtype", None), getattr(mc, "max_model_len", None)
         self._pack = None                                  # (workspace keys, slice pages, kv heads)
-        if _prefill_mode() == "packed" and _HAS_FA and not _pack_off() and hk and hs and max_len and \
-                isinstance(mdt, torch.dtype):
-            self._pack = (*_pack_geometry(hk, hs, torch.empty((), dtype=mdt).element_size(), max_len), hk)
+        if _prefill_mode() == "packed" and _HAS_FA and not _pack_off():
+            if hk and hs and max_len and isinstance(mdt, torch.dtype):
+                self._pack = (*_pack_geometry(hk, hs, torch.empty((), dtype=mdt).element_size(), max_len), hk)
+            else:                                          # the impl still reserves its workspace: say why it idles
+                warnings.warn(f"kushkash: packed prefill off for this engine (KV spec num_kv_heads={hk}, "
+                              f"head_size={hs}, model dtype={mdt!r}, max_model_len={max_len}); prefill rows use "
+                              "the per-row path", stacklevel=2)
 
     def _check_seq_lens(self, host: np.ndarray, host_t: torch.Tensor, dev: torch.Tensor) -> None:
         """The prefill path takes history lengths from vLLM's host copy of seq_lens (documented by vLLM 0.31 as
-        exact for prefill rows); the kernels use the device copy. Whether they agree is a property of the vLLM
-        version, not of the data, so the first _SL_STRICT prefill steps of every engine compare them
-        synchronously and abort before attention runs on a mismatch. Later prefill steps compare on the device
-        (no sync) into a sticky flag; every 256 steps of any kind build() copies the flag to the host without
-        blocking and reads it once that copy has finished, which bounds, but does not close, the window if a
-        mismatch first appears later. KUSHKASH_CHECK keeps every step synchronous. host_t: `host` on the device."""
+        exact for prefill rows; 0.32-0.34 pass these checks); the kernels use the device copy. Whether they agree
+        is a property of the vLLM version, not of the data, so the first _SL_STRICT prefill steps of every engine
+        compare them synchronously and abort before attention runs on a mismatch. Later prefill steps compare on
+        the device (no sync) into a sticky flag; every 256 steps of any kind build() copies the flag to the host
+        without blocking and reads it once that copy has finished, which bounds, but does not close, the window
+        if a mismatch first appears later. KUSHKASH_CHECK keeps every step synchronous. host_t: `host` on the
+        device."""
         self._sl_checks += 1
         if _CHECK or self._sl_checks <= _SL_STRICT:
             if not torch.equal(host_t, dev):
@@ -562,7 +576,8 @@ class KushMetadataBuilder(AttentionMetadataBuilder[KushMetadata]):
                           num_actual_tokens=cam.num_actual_tokens, num_decodes=nd, num_reqs=n)
         if n_pre:
             qsl = cam.query_start_loc_cpu[:n + 1].numpy()
-            # exact for prefill rows (vLLM 0.31 contract; optimistic only for async spec-decode rows,
+            # exact for prefill rows (vLLM 0.31 contract, checked at run time on 0.31-0.34; optimistic only for
+            # async spec-decode rows,
             # which this backend rejects); decode rows below use device seq_lens only
             sl = (cam.seq_lens_cpu_upper_bound[:n] if cam.seq_lens_cpu_upper_bound is not None
                   else cam.seq_lens[:n].cpu()).numpy()

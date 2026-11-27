@@ -59,7 +59,8 @@ def plain_attention(cfg):
 
 
 def engine_overrides(model: str) -> dict:
-    """Extra LLM() arguments the model's config needs under vLLM 0.31 ({} for ordinary models)."""
+    """Extra LLM() arguments the model's config needs (found on vLLM 0.31; harmless on later versions; {} for
+    ordinary models)."""
     from transformers import AutoConfig
     if getattr(AutoConfig.from_pretrained(model), "dual_chunk_attention_config", None) is None:
         return {}

@@ -231,7 +231,8 @@ def test_compile_cache_state_marks_capacity(tmp_path):
 
 
 def test_dual_chunk_config_dropped(monkeypatch):
-    """Qwen2.5-*-1M: vLLM 0.31 passes dual_chunk_attention_config to FlashAttention (TypeError on layer_idx)."""
+    """Qwen2.5-*-1M: vLLM 0.31 passes dual_chunk_attention_config to FlashAttention (TypeError on layer_idx; later
+    versions not checked: the override is harmless either way)."""
     import transformers
     from transformers import PretrainedConfig
     one_m = PretrainedConfig(dual_chunk_attention_config={"chunk_size": 262144, "local_size": 8192})

@@ -645,3 +645,20 @@ def test_flash_attn_needs_ampere(cap, want, monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(kb)
+
+
+def test_customize_spec_rejects_a_foreign_page_size(monkeypatch):
+    """A spec that already carries a page size must carry kushkash's: anything else would misplace pages."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class Spec:
+        head_size: int
+        state_content_bytes: int | None = None
+
+    monkeypatch.setenv("KUSHKASH_BITS", "4")
+    once = kb.KushAttentionBackend.customize_spec(Spec(128))
+    assert once.state_content_bytes == record_bytes(128, 4) // PAGE
+    assert kb.KushAttentionBackend.customize_spec(once) is once          # idempotent
+    with pytest.raises(ValueError, match="pages need"):
+        kb.KushAttentionBackend.customize_spec(Spec(128, state_content_bytes=256))

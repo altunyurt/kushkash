@@ -27,6 +27,7 @@ CHILD = r'''
 import json, os, random, sys, time
 a = json.loads(sys.argv[1])
 try:                                                    # vLLM 0.31 in notebooks: io.UnsupportedOperation: fileno
+    # (checked on 0.31 only)
     sys.stdout.fileno()
 except Exception:
     sys.stdout.fileno = lambda: 1

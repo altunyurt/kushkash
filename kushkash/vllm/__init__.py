@@ -9,12 +9,34 @@ backend publishes its own page size (customize_spec), so vLLM's block manager al
 compressed pages and its capacity / concurrency numbers reflect them.
 """
 import threading
+import warnings
 
 BACKEND = "kushkash.vllm.backend.KushAttentionBackend"
+TESTED = ((0, 31), (0, 34))                         # vLLM minor versions tested (pyproject pins the same range)
+
+
+def untested_vllm(version: str) -> str | None:
+    """A warning text if `version` is outside the tested vLLM range, else None (dev / unparsable versions: None)."""
+    parts = version.split(".")[:2]
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return None
+    v = (int(parts[0]), int(parts[1]))
+    if TESTED[0] <= v <= TESTED[1]:
+        return None
+    lo, hi = (".".join(map(str, t)) for t in TESTED)
+    return (f"kushkash: vLLM {version} is untested (tested: {lo} to {hi}); it may fail at startup or, if an "
+            f"internal API changed meaning, give wrong results. Run tests/test_vllm_gpu.py before relying on it.")
 
 
 def register() -> None:
+    from importlib.metadata import version
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+    try:
+        msg = untested_vllm(version("vllm"))
+    except Exception:                       # the check only informs: unreadable metadata must not block the plugin
+        msg = None
+    if msg:
+        warnings.warn(msg, stacklevel=2)
     register_backend(AttentionBackendEnum.CUSTOM, BACKEND)
     patch_hybrid_req_idx()
 

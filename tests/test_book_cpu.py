@@ -26,12 +26,20 @@ def code_cells(path):
     return [c for c in nbformat.read(path, 4).cells if c.cell_type == "code"]
 
 
+def _content(path):
+    """What a notebook says (cells, outputs and metadata), not how this nbformat version serializes it."""
+    nb = nbformat.read(path, 4)
+    return nb.metadata, [(c.cell_type, c.get("id"), c.source, c.metadata, c.get("outputs"), c.get("execution_count"))
+                         for c in nb.cells]
+
+
 def test_notebooks_match_generator(tmp_path):
     subprocess.run([sys.executable, str(BOOK / "make_book.py"), str(tmp_path)], check=True, capture_output=True)
     made = sorted(p.name for p in tmp_path.iterdir())
     for name in made:
-        assert (BOOK / name).read_text() == (tmp_path / name).read_text(), \
-            f"bench/book/{name} differs from make_book.py's output: run python bench/book/make_book.py"
+        same = (_content(BOOK / name) == _content(tmp_path / name) if name.endswith(".ipynb")
+                else (BOOK / name).read_text() == (tmp_path / name).read_text())
+        assert same, f"bench/book/{name} differs from make_book.py's output: run python bench/book/make_book.py"
     assert {p.name for p in NOTEBOOKS} == {n for n in made if n.endswith(".ipynb")}
 
 

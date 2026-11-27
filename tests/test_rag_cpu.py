@@ -1,5 +1,6 @@
 """RAG test kit (bench/rag): fixed built-in corpus, retrieval, streamed answers with per-token probabilities, and the
 near-tie / confident classification of lost answers. No GPU: a stdlib server stands in for vLLM."""
+import importlib.util
 import json
 import math
 import subprocess
@@ -9,9 +10,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 RAG = Path(__file__).resolve().parents[1] / "bench" / "rag"
-sys.path.insert(0, str(RAG))
-import rag_client as rc  # noqa: E402
-import rag_compare as cmp  # noqa: E402
+
+
+def _load(name):                                    # by file path: sys.path and sys.modules stay untouched
+    spec = importlib.util.spec_from_file_location(f"_kk_{name}", RAG / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rc, cmp = _load("rag_client"), _load("rag_compare")
 
 
 def test_builtin_corpus_is_fixed():
