@@ -489,6 +489,13 @@ class KushMetadataBuilder(AttentionMetadataBuilder[KushMetadata]):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         if getattr(vllm_config, "speculative_config", None) is not None:
             raise NotImplementedError("kushkash backend does not support speculative decoding")
+        # all page arithmetic (block-table indexing, K tail, pos // PAGE in the kernels) assumes PAGE-token blocks.
+        # vLLM 0.34 allocates 64-token blocks (3,712 on a hybrid) but hands the backend 32-token kernel blocks, as
+        # get_supported_kernel_block_sizes asks (measured: spec block_size 32, block table in 32-token pages)
+        bs = getattr(kv_cache_spec, "block_size", None)
+        if bs is not None and bs != PAGE:
+            raise ValueError(f"kushkash: vLLM hands this backend {bs}-token KV blocks; kushkash pages hold {PAGE} "
+                             "tokens. This vLLM does not split its blocks for the backend as 0.31-0.34 do.")
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=False)
         sched = vllm_config.scheduler_config

@@ -275,7 +275,8 @@ def test_one_upload_per_step():
 def test_fresh_run_cu_seqlens_from_device(monkeypatch):
     """cu_seqlens of a fresh run are sliced from the device query_start_loc (no upload)."""
     monkeypatch.setattr(kb, "_HAS_FA", True)
-    b = kb.KushMetadataBuilder(SimpleNamespace(), ["l0"], make_cfg(max_seqs=4, max_len=256), torch.device("cpu"))
+    with pytest.warns(UserWarning, match="packed prefill off"):     # the bare spec has no head geometry: per-row path
+        b = kb.KushMetadataBuilder(SimpleNamespace(), ["l0"], make_cfg(max_seqs=4, max_len=256), torch.device("cpu"))
     md = b.build(0, _cam([5, 7, 3, 4], [0, 0, 10, 0]))
     (r0, r1, mq, cu), (s0, s1, _, cu2) = md.fresh_runs
     assert (r0, r1, mq, cu.tolist(), cu.dtype) == (0, 2, 7, [0, 5, 12], torch.int32)
@@ -662,3 +663,11 @@ def test_customize_spec_rejects_a_foreign_page_size(monkeypatch):
     assert kb.KushAttentionBackend.customize_spec(once) is once          # idempotent
     with pytest.raises(ValueError, match="pages need"):
         kb.KushAttentionBackend.customize_spec(Spec(128, state_content_bytes=256))
+
+
+def test_builder_refuses_blocks_that_are_not_pages():
+    """The builder must receive PAGE-token blocks (vLLM splits its own larger blocks for the backend)."""
+    cfg = SimpleNamespace(speculative_config=None)
+    with pytest.raises(ValueError, match="pages hold 32"):
+        kb.KushMetadataBuilder(SimpleNamespace(block_size=64, num_kv_heads=2, head_size=128), ["l0"], cfg,
+                               torch.device("cpu"))
