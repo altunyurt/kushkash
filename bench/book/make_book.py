@@ -525,11 +525,12 @@ def rel_quarters(d, model):
     if "auto" not in r or "kush4" not in r:
         return None
     nb, nk = r["auto"]["nll"].astype(np.float64), r["kush4"]["nll"].astype(np.float64)
-    n = min(len(nb), len(nk)); nb, nk = nb[:n], nk[:n]
+    n = min(len(nb), len(nk)); keep = np.isfinite(nb[:n]).all(axis=1); nb, nk = nb[:n][keep], nk[:n][keep]
     q = nb.shape[1] // 4
     quart = [100 * (np.exp(nk[:, i * q:(i + 1) * q].mean() - nb[:, i * q:(i + 1) * q].mean()) - 1) for i in range(4)]
     c = Q.compare(r["auto"], r["kush4"])
-    return {"whole": 100 * c["dppl"] / np.exp(nb.mean()), "quarters": quart, "dppl": c["dppl"], "ci": c["dppl_ci"], "n": n}
+    return {"whole": 100 * c["dppl"] / np.exp(nb.mean()), "quarters": quart, "dppl": c["dppl"], "ci": c["dppl_ci"],
+            "n": int(keep.sum())}
 
 def niah(d, model):
     p = Path(d) / slug(model)
@@ -1083,7 +1084,9 @@ if LM:
          None if None in pk else pk == ("10/10", "10/10"))
     gate("B4", "11", "kush4 Δppl", "<= +0.02, CI upper <= +0.03",
          "not run" if "dppl" not in c else f"{c['dppl']:+.4f} [{c['dppl_ci'][0]:+.4f}, {c['dppl_ci'][1]:+.4f}]",
-         None if "dppl" not in c else (c["dppl"] <= 0.02 and c["dppl_ci"][1] <= 0.03))
+         None if "dppl" not in c else (c["dppl"] <= 0.02 and c["dppl_ci"][1] <= 0.03),
+         f"{c['windows']} windows; {c['dropped']} dropped: the 16-bit cache's own scores are not finite there"
+         if c.get("dropped") else "")
     tr = ratio(tp.get("kush4", {}).get("throughput_out_tok_s"), tp.get("auto", {}).get("throughput_out_tok_s"))
     gate("B5", "11", "throughput kush4 vs auto, 2k + 2k", "INFO (no README number)",
          "not run" if tr is None else f"{x(tr)} (in flight {tp['auto'].get('mean_running')} vs {tp['kush4'].get('mean_running')})",

@@ -410,3 +410,22 @@ def test_report_header_old_run_without_ppl_windows(tmp_path):
         _fake_run(tmp_path, "m/o", kv, nll, top1, g, ppl_windows=None)
     rep = q.report(str(tmp_path), 50)
     assert "ppl ? x 9 tokens" in rep and "None" not in rep.split("\n")[1] and "ppl off" not in rep
+
+
+def test_compare_drops_windows_the_base_cannot_score():
+    """Non-finite scores in the 16-bit run (the model, e.g. fp16 overflow) drop that window from both rows; a window
+    non-finite only in the compared format stays, so a broken format cannot hide behind the filter."""
+    import numpy as np
+    import quality as q
+    rng = np.random.default_rng(0)
+    nb = rng.random((8, 64))
+    nk = nb + 0.001
+    nb[3, 5] = nk[3, 5] = np.inf
+    top = np.zeros((8, 64), np.int32)
+    c = q.compare({"nll": nb, "top1": top}, {"nll": nk, "top1": top}, B=200)
+    assert c["windows"] == 7 and c["dropped"] == 1 and np.isfinite(c["dppl"]) and c["dppl"] > 0
+    nk2 = nb.copy()
+    nb2 = nb.copy(); nb2[3, 5] = 1.0
+    nk2[3, 5] = 1.0; nk2[6, 0] = np.inf                       # only the format: kept, result not finite
+    c2 = q.compare({"nll": nb2, "top1": top}, {"nll": nk2, "top1": top}, B=200)
+    assert c2["dropped"] == 0 and not np.isfinite(c2["dppl"])
