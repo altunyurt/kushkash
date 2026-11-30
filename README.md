@@ -45,6 +45,14 @@ Throughput is output tokens/s with the queue kept full (2,048-token prompts, 2,0
 one whole wave: every request in flight finishes and is replaced once, so each cache type is measured over the same
 mix of prompt processing and generation. One run per setting.
 
+kushkash int4 vs vLLM's 16-bit cache, by setup and GPU (vLLM version in brackets; the tables below give details):
+
+| Setup | L4 | RTX PRO 6000 | A100 80 GB |
+|---|---|---|---|
+| Qwen2.5-7B-Instruct, 4 GiB KV cache | 2.61x (0.31) | 2.38x (0.34) | 2.14x (0.34) |
+| Qwen2.5-7B-Instruct, 24 GiB KV cache | does not fit | 2.22x (0.34) | 1.63x (0.34) |
+| Qwen3-8B-AWQ, `--gpu-memory-utilization 0.90` | not run | 2.22x (0.31), 2.25x (0.34) | 1.68x (0.34) |
+
 ### Against the other 4-bit formats (Qwen3-8B-AWQ, RTX PRO 6000, vLLM 0.31)
 
 `--gpu-memory-utilization 0.90`, `--max-model-len 4096`, `--max-num-seqs` = the requests each cache holds
@@ -64,10 +72,10 @@ mix of prompt processing and generation. One run per setting.
 - Perplexity: WikiText-2 on the same GPU and weights ([section 4](#4-quality-compared-with-vllms-cache-formats));
   GSM8K on these weights: [AWQ weights](#on-awq-4-bit-weights).
 - Not included: vLLM's `nvfp4` cache (needs compute capability 10.x, such as a B200; this GPU is 12.0).
-- **The ratio depends on the GPU** (vLLM 0.34, one run each): 2.25x on the RTX PRO 6000, **1.68x on an A100 80 GB**
-  (400 W cap; 16-bit vs kushkash int4: 112 vs 384 requests in flight, 59 vs 120 ms per step, 1,914 vs 3,218 tok/s).
-  The 16-bit step takes about as long on both GPUs; the kushkash int4 step takes about 29% longer on the A100
-  (calculated). Cause (dequantization compute or memory traffic): Unknown.
+- **On an A100 80 GB (vLLM 0.34, 400 W cap): 1.68x.** 16-bit vs kushkash int4: 112 vs 384 requests in flight,
+  59 vs 120 ms per step, 1,914 vs 3,218 tok/s. The int4 step is 2.05x the 16-bit step there, against 1.52x in the
+  table above (vLLM 0.31; both calculated). The vLLM 0.34 run on this GPU recorded no step times, so the version's
+  share of that gap is Unknown, and so is the cause on the A100 (dequantization compute or memory traffic).
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 1.
 
@@ -96,8 +104,7 @@ Output tokens/s at other `max_num_seqs` (same run):
 - The 4 GiB is the cache alone; kushkash's buffers come on top. Sized with `--gpu-memory-utilization` instead, which
   charges them, the int4 cache holds 3.19x the tokens of vLLM's default.
 - With more KV memory or shorter requests, model weights take a larger share of each step and the ratio shrinks.
-- **Other GPUs** (vLLM 0.34, same 4 GiB setup): 2.38x on an RTX PRO 6000, 2.14x on an A100 80 GB. With a 24 GiB
-  cache: 2.22x and 1.63x.
+- Other GPUs and a 24 GiB cache: [summary table](#3-measured-serving-throughput).
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 7.
 
@@ -526,9 +533,10 @@ revisited one at a time in random order, each with a new turn:
 | Time to first token, median | 3.81 s | **0.137 s** |
 | Same, when everything fits either way (12 conversations) | 0.166 s | 0.115 s |
 
-On faster GPUs recomputing costs less, so the gain shrinks (vLLM 0.34, same setup): 13.6x on an RTX PRO 6000
-(0.041 vs 0.556 s), 11.6x on an A100 80 GB (0.076 vs 0.880 s), against 27.8x on the L4 (calculated from the table).
-About 1% of revisits are recomputed on all three.
+The gain depends on the GPU (vLLM 0.34, same setup): 13.6x on an RTX PRO 6000 (0.041 vs 0.556 s), 11.6x on an
+A100 80 GB (0.076 vs 0.880 s), against 27.8x on the L4 (calculated from the table). Both larger GPUs recompute a
+revisit faster than the L4, which shrinks the gap; why the A100's gain is the smaller of the two is Unknown. About
+1% of revisits are recomputed on all three.
 
 The gain is how much fits, not copy speed. vLLM offloads prompt tokens only by default; pass
 `kv_transfer_config={"kv_connector_extra_config": {"offload_prompt_only": False}}` to offload replies too.
