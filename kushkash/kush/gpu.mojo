@@ -633,9 +633,10 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
     ahead (with its codes); 6 = q read from bank-conflict-free shared copies in step 1; 7 = 6 with the fp16 q
     fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
-    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 = 0 (the scale
-    staging, a probe variant before it became the default); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes
-    past L1 + 5; 15 = 0 without the scale staging (the kernel before it). 1-11, 13, 14 vary that older kernel."""
+    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 unused (was 0
+    under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
+    scale staging (the kernel before it). 1-11, 13, 14 vary that older kernel.
+    Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -652,7 +653,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and (MODE == 0 or MODE == 12)
+    comptime STG = PREFETCH and MODE == 0
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
     comptime CH = DC // 16                            # 16-byte V chunks per token row

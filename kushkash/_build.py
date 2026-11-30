@@ -121,18 +121,24 @@ class GpuConfig:
     def tensor_cores(self) -> bool:
         return _sm(self.arch) >= 80 and self.head_dim % 128 == 0 and self.group <= 8
 
+    def decode_smem(self, nw: int) -> int:
+        """Static shared memory (bytes) of the decode kernel at nw warps; mirrors the stack_allocations in gpu.mojo."""
+        D, G = self.head_dim, self.group
+        if self.tensor_cores:
+            smem = G * D * 6 + nw * PAGE * (D + 8) * 2 + G * PAGE * 4 + 2 * nw * G * 4   # q fp32 + fp16
+            if self.bits == 4:                       # cp.async scale staging: two slots of 4*D + 4*PAGE per warp
+                smem += nw * 2 * (4 * D + 4 * PAGE)
+            return smem
+        dc = D if self.bits == 8 else D // 2
+        stage = nw * PAGE * (dc // 4 + 4)
+        return (G * D + nw * G * D + max(stage, nw * G * D) + nw * PAGE * G + 2 * nw * G) * 4
+
     @property
     def warps(self) -> int:
         """Warps per decode block: the most (<= 4) whose static shared memory fits."""
         D, G = self.head_dim, self.group
         for nw in (4, 2, 1):
-            if self.tensor_cores:
-                smem = G * D * 6 + nw * PAGE * (D + 8) * 2 + G * PAGE * 4 + 2 * nw * G * 4   # q fp32 + fp16
-            else:
-                dc = D if self.bits == 8 else D // 2
-                stage = nw * PAGE * (dc // 4 + 4)
-                smem = (G * D + nw * G * D + max(stage, nw * G * D) + nw * PAGE * G + 2 * nw * G) * 4
-            if smem <= SMEM_LIMIT:
+            if self.decode_smem(nw) <= SMEM_LIMIT:
                 return nw
         raise BuildError(f"head_dim={D} with {G} q heads per kv head exceeds shared memory")
 

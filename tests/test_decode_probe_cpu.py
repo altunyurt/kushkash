@@ -99,5 +99,6 @@ def test_staged_verdict_bars():
 
 
 def test_fix_verdict_bars():
-    v = dp.fix_verdict(505.0, 440.0, 470.0, 490.0)
-    assert "PASS" in v[0] and "PASS" in v[1] and "below the bar" in v[2]
+    v = dp.fix_verdict(505.0, 470.0, 490.0)
+    assert "PASS" in v[0] and "below the bar" in v[1]
+    assert "stage" not in dp.MODES and 12 not in dp.MODES.values()   # MODE 12 was MODE 0 under another name

@@ -17,7 +17,6 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     v-scales@L1  MODE 9: v scale / bias (step 4) from the warp's first page, k scale / bias real
     touch1     MODE 10: full+pf with real cached loads (one word per scale line) instead of the prefetch hint
     touch2     MODE 11: touch1 two pages ahead
-    stage      MODE 12: the scale block staged through shared memory with cp.async, one page ahead
     cg+touch   MODE 13: code loads past L1 (ld.global.cg) + touch1
     cg+pf      MODE 14: code loads past L1 + full+pf
     old        MODE 15: the kernel before the scale staging (main up to 0.6.2)
@@ -61,15 +60,14 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                                        # the step that waits (1: k scale / bias, 4: v scale / bias)
                 "touch": 0.95,         # touch1 <= 95% of full -> real loads work where the prefetch hint did not
                 "distance": 0.98,      # touch2 <= 98% of touch1 -> loading two pages ahead matters
-                "stage": 0.90,         # (after ncu run 7) stage <= 90% of full -> production candidate
                 "cg": 0.95,            # cg+touch / cg+pf <= 95% of full -> the code stream evicts the scales
                 "staged": 0.90,        # (production, 2026-11-30) A100: full <= 90% of old at 128 x 4096 and 16 x 16384
                 "no-regress": 1.03}    # any GPU: full <= 103% of old
 
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
-         "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "stage": 12, "cg+touch": 13, "cg+pf": 14,
+         "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "cg+touch": 13, "cg+pf": 14,
          "old": 15}
-SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2", "stage", "cg+touch", "cg+pf", "old")   # = full's values
+SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2", "cg+touch", "cg+pf", "old")   # = full's values
 DEFAULT = ("full", "old", "loads", "math")
 
 # CUDA driver enums
@@ -146,12 +144,11 @@ def staged_verdict(full: float, old: float) -> str:
     return f"scale staging (full) vs the kernel before it (old): {full:.1f} vs {old:.1f} us ({r - 1:+.1%}): {tag}"
 
 
-def fix_verdict(full: float, stage: float, cg_touch: float, cg_pf: float) -> list[str]:
+def fix_verdict(full: float, cg_touch: float, cg_pf: float) -> list[str]:
     b = VERDICT_BARS
     line = lambda name, t, bar: (f"{name}: {t:.1f} vs {full:.1f} us ({t / full - 1:+.1%}): "
                                  + ("PASS" if t <= bar * full else f"below the bar (<= {bar:.0%} of full)"))
-    return [line("scales staged in shared memory (cp.async)", stage, b["stage"]),
-            line("codes past L1 + real early scale loads", cg_touch, b["cg"]),
+    return [line("codes past L1 + real early scale loads", cg_touch, b["cg"]),
             line("codes past L1 + prefetch hint", cg_pf, b["cg"])]
 
 
@@ -393,8 +390,8 @@ def report(r: dict) -> list[str]:
             *(("- " + s for s in scale_verdict(base, rows["scales@L1"]["us"], rows["k-scales@L1"]["us"],
                                                 rows["v-scales@L1"]["us"], rows["touch1"]["us"], rows["touch2"]["us"]))
               if has("scales@L1", "k-scales@L1", "v-scales@L1", "touch1", "touch2") else ()),
-            *(("- " + s for s in fix_verdict(base, rows["stage"]["us"], rows["cg+touch"]["us"], rows["cg+pf"]["us"]))
-              if has("stage", "cg+touch", "cg+pf") else ()),
+            *(("- " + s for s in fix_verdict(base, rows["cg+touch"]["us"], rows["cg+pf"]["us"]))
+              if has("cg+touch", "cg+pf") else ()),
             *(("- " + s for s in q_verdict(base, rows["q-pad"]["us"], rows["q-reg"]["us"])) if has("q-pad", "q-reg")
               else ()),
             *per_round, ""]

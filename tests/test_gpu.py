@@ -39,6 +39,7 @@ CASES = [  # (D, bits, G, dtype, B, N)
     (128, 4, 12, torch.float16, 2, 500),                                       # G > 8 -> CUDA-core path
     (64, 4, 4, torch.bfloat16, 2, 2000), (64, 8, 2, torch.float16, 1, 70),
     (256, 4, 2, torch.float16, 2, 1500), (256, 8, 8, torch.bfloat16, 1, 4100),
+    (256, 4, 7, torch.bfloat16, 1, 3000), (256, 4, 8, torch.float16, 2, 1100),  # int4 scale staging -> 1 warp
     (128, 4, 4, torch.float32, 1, 33), (128, 4, 4, torch.float16, 1, 31),     # tail-only / one page
 ]
 

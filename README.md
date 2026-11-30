@@ -743,6 +743,7 @@ Results that differ from the README's, or come from other GPUs and models, are w
 | `pytest tests/test_sglang_backend_cpu.py` | nothing (SGLang stubbed) | SGLang backend bookkeeping |
 | `pytest tests/test_quality_stats.py tests/test_rivals_cpu.py tests/test_niah_cpu.py tests/test_headline_cpu.py tests/test_smoke_models.py tests/test_prefix_check_cpu.py` | nothing | benchmark statistics, reports and gates |
 | `pytest tests/test_rag_cpu.py tests/test_book_cpu.py` | nothing (`nbformat`) | RAG kit; benchmark-book notebooks match their generator, every benchmark flag exists, every chapter's analysis runs |
+| `pytest tests/test_build_cpu.py tests/test_decode_probe_cpu.py` | nothing | decode kernel's shared-memory estimate and warp count; `bench/decode_probe.py` occupancy pinning and verdict bars |
 | `pytest tests/test_vllm_backend_cpu.py tests/test_packed_microbench_cpu.py tests/test_steady_cpu.py tests/test_vllm_hybrid_cpu.py` | vLLM importable | vLLM backend on CPU, benchmark gates, whole-wave window, hybrid-model metadata |
 | `pytest tests/test_gpu.py` | NVIDIA GPU | GPU vs CPU pages, decode vs reference, HF on GPU |
 | `pytest tests/test_vllm_gpu.py -s` (or `python tests/test_vllm_gpu.py` for every execution mode) | GPU + vLLM | end-to-end serving: passkey, prefix caching, RAM tier, tensor parallelism (2 / 4 GPUs, skipped with fewer) |
