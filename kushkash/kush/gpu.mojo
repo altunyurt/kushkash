@@ -633,12 +633,13 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
     ahead (with its codes); 6 = q read from bank-conflict-free shared copies in step 1; 7 = 6 with the fp16 q
     fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
-    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 unused (was 0
+    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 rejected (was 0
     under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
     scale staging (the kernel before it). 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
+    comptime assert MODE != 12, "decode_probe MODE 12 is retired (it equalled MODE 0, now it would equal MODE 15)"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4

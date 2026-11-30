@@ -8,13 +8,16 @@ import pytest
 _spec = importlib.util.spec_from_file_location(      # _build alone: no torch import
     "kk_build", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kushkash", "_build.py"))
 _b = importlib.util.module_from_spec(_spec)
-sys.modules["kk_build"] = _b
+sys.modules["kk_build"] = _b                        # the frozen dataclasses look their module up while being built
 _spec.loader.exec_module(_b)
+del sys.modules["kk_build"]
 SMEM_LIMIT, GpuConfig = _b.SMEM_LIMIT, _b.GpuConfig
 
-# ptxas -v "bytes smem" of kush_decode_tc (sm_80, fp16), 2026-12-01: (D, bits, G, NW) -> bytes
+# ptxas -v "bytes smem" (sm_80, fp16), 2026-12-01: (D, bits, G, NW) -> bytes. G <= 8: kush_decode_tc; G > 8:
+# kush_decode (CUDA cores; D=256 G=9 NW=2 is the tightest supported config, 624 B under the limit)
 PTXAS = {(256, 4, 7, 2): 50160, (256, 4, 8, 2): 51840, (256, 4, 7, 1): 30912, (256, 4, 8, 1): 32576,
-         (256, 4, 4, 2): 45120, (256, 8, 7, 2): 45552, (256, 8, 8, 2): 47232}
+         (256, 4, 4, 2): 45120, (256, 8, 7, 2): 45552, (256, 8, 8, 2): 47232,
+         (256, 4, 9, 2): 48528, (256, 8, 9, 2): 48528, (256, 4, 12, 1): 38496, (256, 8, 12, 1): 38496}
 
 
 @pytest.mark.parametrize("key", sorted(PTXAS))
