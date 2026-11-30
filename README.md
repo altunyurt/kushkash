@@ -11,8 +11,8 @@ compressed cache directly. The kernels run on NVIDIA GPUs and on CPUs.
 | Tokens held | 2.9–3.5x (higher at long context) |
 | Perplexity | about +0.1%; no measurable growth up to 128k tokens, idle or under full load |
 | GSM8K accuracy | unchanged |
-| Serving throughput | 2.6x on an L4, 2.2x on an RTX PRO 6000 |
-| Not covered | MLA and sliding-window models (refused), hybrid models outside vLLM, Mamba-2 hybrids, H100 / B200, tensor-parallel throughput, non-hybrid models above 8B |
+| Serving throughput | depends on the GPU: 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.7–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 1.68x, RTX PRO 6000 2.25x) |
+| Not covered | MLA and sliding-window models (refused), hybrid models outside vLLM, Mamba-2 hybrids, H100 / B200, tensor-parallel throughput, non-hybrid models above 8B except one ([Qwen2.5-72B-AWQ](#larger-model-qwen25-72b-instruct-awq)) |
 
 Outputs are not batch-invariant, with a 16-bit cache too: the same prompt can give slightly different text on a busy
 server, and kushkash int4 changes the top choice at about 1.7x as many positions ([under load](#under-serving-load)).
@@ -64,6 +64,10 @@ mix of prompt processing and generation. One run per setting.
 - Perplexity: WikiText-2 on the same GPU and weights ([section 4](#4-quality-compared-with-vllms-cache-formats));
   GSM8K on these weights: [AWQ weights](#on-awq-4-bit-weights).
 - Not included: vLLM's `nvfp4` cache (needs compute capability 10.x, such as a B200; this GPU is 12.0).
+- **The ratio depends on the GPU** (vLLM 0.34, one run each): 2.25x on the RTX PRO 6000, **1.68x on an A100 80 GB**
+  (400 W cap; 16-bit vs kushkash int4: 112 vs 384 requests in flight, 59 vs 120 ms per step, 1,914 vs 3,218 tok/s).
+  The 16-bit step takes about as long on both GPUs; the kushkash int4 step takes about 29% longer on the A100
+  (calculated). Cause (dequantization compute or memory traffic): Unknown.
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 1.
 
@@ -92,6 +96,8 @@ Output tokens/s at other `max_num_seqs` (same run):
 - The 4 GiB is the cache alone; kushkash's buffers come on top. Sized with `--gpu-memory-utilization` instead, which
   charges them, the int4 cache holds 3.19x the tokens of vLLM's default.
 - With more KV memory or shorter requests, model weights take a larger share of each step and the ratio shrinks.
+- **Other GPUs** (vLLM 0.34, same 4 GiB setup): 2.38x on an RTX PRO 6000, 2.14x on an A100 80 GB. With a 24 GiB
+  cache: 2.22x and 1.63x.
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 7.
 
@@ -170,6 +176,22 @@ Same measurement on the AWQ versions of both models (L4):
 - No GSM8K difference is measurable. 4-bit weights do not change which formats work.
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 2.
+
+#### Larger model: Qwen2.5-72B-Instruct-AWQ
+
+One RTX PRO 6000 (96 GB), vLLM 0.34, `--gpu-memory-utilization 0.90`, about 44 GiB left for the KV cache:
+
+| | 16-bit (vLLM default) | kushkash int4 |
+|---|---|---|
+| Tokens held | 1x | **3.35x** |
+| Passkey retrieval, 8k / 16k | Unknown | 10/10, 10/10 |
+| Δ perplexity [95% CI] | — | +0.0068 [+0.0051, +0.0085] (121 of 128 windows) |
+| Output tok/s, 2k prompt + 2k output | 1x | 1.58x (requests in flight 32.9 vs 101.7) |
+
+- 7 windows are left out: the model's fp16 weights give non-finite scores in the same 7 windows with either cache.
+- Throughput gains less than at 7–8B. Likely cause (not measured): the 72B weights take a larger share of each step.
+
+Reproduce: [benchmark book](#check-the-claims-on-your-own-gpu), chapter 11.
 
 ### Long context (32k to 128k)
 
@@ -384,6 +406,8 @@ Both buffers come out of the memory vLLM would otherwise give to the KV cache.
 - Net effect on an L4 (`--gpu-memory-utilization 0.90`, `--max-model-len 4096`, 256 requests): the int4 cache holds
   3.19x the tokens of vLLM's default on Qwen2.5-7B and 2.86x on Qwen3-8B, where the format alone gives 3.46x. A
   lower `--max-num-seqs` shrinks the exact key buffer in proportion.
+- On larger GPUs the buffers are a smaller share: Qwen2.5-7B holds 3.44x on an A100 80 GB and on an RTX PRO 6000
+  (vLLM 0.34, same settings).
 - The workspace size does not change outputs. A step with more earlier context than fits runs in more groups (a
   two-group step: 2.5–3% more attention time per layer on an L4).
 
@@ -501,6 +525,10 @@ revisited one at a time in random order, each with a new turn:
 | Revisit served from GPU / RAM / recomputed | 1.5% / 6.3% / 92.2% | 25% / 74% / 1% |
 | Time to first token, median | 3.81 s | **0.137 s** |
 | Same, when everything fits either way (12 conversations) | 0.166 s | 0.115 s |
+
+On faster GPUs recomputing costs less, so the gain shrinks (vLLM 0.34, same setup): 13.6x on an RTX PRO 6000
+(0.041 vs 0.556 s), 11.6x on an A100 80 GB (0.076 vs 0.880 s), against 27.8x on the L4 (calculated from the table).
+About 1% of revisits are recomputed on all three.
 
 The gain is how much fits, not copy speed. vLLM offloads prompt tokens only by default; pass
 `kv_transfer_config={"kv_connector_extra_config": {"offload_prompt_only": False}}` to offload replies too.
