@@ -26,3 +26,8 @@ def test_gap_shares_split_the_memory_wait():
     s = dp.gap_shares(585.6, 450.4, 460.0, 580.0)           # scales from L1 remove 93% of the 135 us wait
     assert "the math waits for these" in s[0] and "the math waits for these" not in s[1]
     assert "no memory wait" in dp.gap_shares(400, 450, 400, 400)[0]
+
+
+def test_prefetch_verdict_bar():
+    assert "PASS" in dp.prefetch_verdict(585.7, 520.0)
+    assert "below the bar" in dp.prefetch_verdict(585.7, 540.0)

@@ -10,6 +10,7 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     math     MODE 2: all the math, every page of a warp read from its first page (L1-resident)
     scales@L1  MODE 3: the real kernel with each page's scales read from the warp's first page (codes real)
     codes@L1   MODE 4: the real kernel with each page's codes read from the warp's first page (scales real)
+    full+pf    MODE 5: the real kernel plus an L1 prefetch of the next page's scales, issued with its codes
     copy     torch copy of a buffer as large as the cache: what this GPU's DRAM gives a plain stream
 
 `loads` and `math` run at the real kernel's blocks per SM (pinned with unused dynamic shared memory); `loads` also
@@ -36,10 +37,11 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "serial": 0.15,        # loads + math within 15% of full -> the two sides do not overlap
                 "pattern": 0.75,       # loads below 75% of the copy bandwidth -> the access pattern costs
                 "warps": 1.15,         # loads 15%+ faster with more warps -> loads are latency-bound
-                "gap": 0.75}           # (2026-11-30, after run 1) a variant that removes >= 75% of full - math
-                                       # names the loads whose latency the math waits for
+                "gap": 0.75,           # (after run 1) a variant that removes >= 75% of full - math names the
+                                       # loads whose latency the math waits for
+                "prefetch": 0.90}      # (after run 2) full+pf <= 90% of full -> worth making the default
 
-MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4}
+MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5}
 
 # CUDA driver enums
 _FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
@@ -86,6 +88,12 @@ def gap_shares(full: float, math: float, scales_l1: float, codes_l1: float) -> l
         tag = " -> the math waits for these" if share >= VERDICT_BARS["gap"] else ""
         out.append(f"{name} from L1 remove {share:.0%} of the {gap:.1f} us the math waits for memory{tag}")
     return out
+
+
+def prefetch_verdict(full: float, pf: float) -> str:
+    ok = pf <= VERDICT_BARS["prefetch"] * full
+    return (f"L1 prefetch of the next page's scales: {pf:.1f} vs {full:.1f} us ({pf / full - 1:+.1%}): "
+            + ("PASS, worth making the default" if ok else f"below the bar (<= {VERDICT_BARS['prefetch']:.0%} of full)"))
 
 
 def smallest(ok, lo: int, hi: int, step: int = 256) -> int | None:
@@ -286,7 +294,8 @@ def report(r: dict) -> list[str]:
     out += ["", *("- " + s for s in verdict(rows["full"]["us"], rows["loads"]["us"], rows["math"]["us"],
                                             rows["loads"]["GB/s"], rows["copy"]["GB/s"], nat)),
             *("- " + s for s in gap_shares(rows["full"]["us"], rows["math"]["us"], rows["scales@L1"]["us"],
-                                            rows["codes@L1"]["us"])), ""]
+                                            rows["codes@L1"]["us"])),
+            "- " + prefetch_verdict(rows["full"]["us"], rows["full+pf"]["us"]), ""]
     return out
 
 

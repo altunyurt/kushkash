@@ -572,6 +572,16 @@ def _blk[MODE: Int](bt: I32P, lp: Int, first: Int) -> Int:
     return Int(bt[unsafe_offset=lp])
 
 
+@always_inline
+def _prefetch_scales_l1[D: Int, BITS: Int](rec: I8P, lane: Int):
+    """Bring a page's scale / bias block (k_scale, k_bias, v_scale, v_bias: 4 * D + 4 * PAGE bytes, contiguous
+    after the codes) into L1, one 128-byte line per lane; no registers held."""
+    comptime SB = 4 * D + 4 * PAGE
+    if lane * 128 < SB:
+        var p = rec.unsafe_offset(off_ks[D, BITS]() + lane * 128)
+        inlined_assembly["prefetch.global.L1 [$0];", NoneType, constraints="l", has_side_effect=True](p)
+
+
 def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0](
     q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
     cache: I8P, block_stride: Int32, head_stride: Int32,
@@ -584,7 +594,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     MODE (diagnostics only, bench/decode_probe.py; outputs are wrong for MODE != 0): 1 = the page loop issues
     every global load of a page (codes, scales, block table) and skips the math; 2 = full math, every page of a
     warp read from that warp's first page (L1-resident); 3 = real codes, scales from the first page; 4 = codes
-    from the first page, real scales."""
+    from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
+    ahead (with its codes)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -655,6 +666,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     comptime if PREFETCH:
         if lp < rng[1]:
             _load_page_tc[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane, kn, vn)
+            comptime if MODE == 5:
+                _prefetch_scales_l1[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane)
     while lp < rng[1]:
         var nxt = lp + NW
         var rec = _rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride)
@@ -673,7 +686,10 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
             comptime for i in range(NVW):
                 vw[unsafe_offset=i] = vn[unsafe_offset=i]
             if nxt < rng[1]:
-                _load_page_tc[D, BITS](_rec(cache, _blk[MODE](bt, nxt, first), h, block_stride, head_stride), lane, kn, vn)
+                var nrec = _rec(cache, _blk[MODE](bt, nxt, first), h, block_stride, head_stride)
+                _load_page_tc[D, BITS](nrec, lane, kn, vn)
+                comptime if MODE == 5:
+                    _prefetch_scales_l1[D, BITS](nrec, lane)
         else:
             _load_page_tc[D, BITS](rec, lane, kw, vw)
 
