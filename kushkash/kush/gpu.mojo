@@ -565,9 +565,9 @@ def _rescale_ot[MT: Int](o: LF32P, ca: Float32, cb: Float32):
 
 @always_inline
 def _blk[MODE: Int](bt: I32P, lp: Int, first: Int) -> Int:
-    """Block id of page lp. MODE 2 (bench/decode_probe.py) pins every page of a warp to its first one, so the
-    page loop runs on L1-resident data."""
-    comptime if MODE == 2:
+    """Block id of page lp for the codes. MODE 2 / 4 (bench/decode_probe.py) pin every page of a warp to its first
+    one, so the codes come from L1."""
+    comptime if MODE == 2 or MODE == 4:
         return Int(bt[unsafe_offset=first])
     return Int(bt[unsafe_offset=lp])
 
@@ -583,7 +583,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     take pages w, w+NW, ... (int4 prefetches the next page into registers).
     MODE (diagnostics only, bench/decode_probe.py; outputs are wrong for MODE != 0): 1 = the page loop issues
     every global load of a page (codes, scales, block table) and skips the math; 2 = full math, every page of a
-    warp read from that warp's first page (L1-resident)."""
+    warp read from that warp's first page (L1-resident); 3 = real codes, scales from the first page; 4 = codes
+    from the first page, real scales."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -657,10 +658,15 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     while lp < rng[1]:
         var nxt = lp + NW
         var rec = _rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride)
-        var ksp = rec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
-        var kbp = rec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
-        var vsp = rec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
-        var vbp = rec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
+        var srec = rec                                  # scales' record (differs only in MODE 3 / 4)
+        comptime if MODE == 3:
+            srec = _rec(cache, Int(bt[unsafe_offset=first]), h, block_stride, head_stride)
+        comptime if MODE == 4:
+            srec = _rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride)
+        var ksp = srec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
+        var kbp = srec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
+        var vsp = srec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
+        var vbp = srec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
         comptime if PREFETCH:
             comptime for i in range(NKW):
                 kw[unsafe_offset=i] = kn[unsafe_offset=i]

@@ -20,3 +20,9 @@ def test_verdict_names_the_side_that_explains_the_time():
     assert dp.verdict(600, 200, 560, 1100, 1800)[0].startswith("math side")
     assert dp.verdict(600, 330, 300, 1100, 1800)[0].startswith("no overlap")
     assert dp.verdict(600, 300, 200, 1100, 1800)[0].startswith("mixed")
+
+
+def test_gap_shares_split_the_memory_wait():
+    s = dp.gap_shares(585.6, 450.4, 460.0, 580.0)           # scales from L1 remove 93% of the 135 us wait
+    assert "the math waits for these" in s[0] and "the math waits for these" not in s[1]
+    assert "no memory wait" in dp.gap_shares(400, 450, 400, 400)[0]

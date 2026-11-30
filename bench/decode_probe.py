@@ -8,6 +8,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     full     MODE 0: the real kernel
     loads    MODE 1: every global load of every page (codes, scales, block table), no math
     math     MODE 2: all the math, every page of a warp read from its first page (L1-resident)
+    scales@L1  MODE 3: the real kernel with each page's scales read from the warp's first page (codes real)
+    codes@L1   MODE 4: the real kernel with each page's codes read from the warp's first page (scales real)
     copy     torch copy of a buffer as large as the cache: what this GPU's DRAM gives a plain stream
 
 `loads` and `math` run at the real kernel's blocks per SM (pinned with unused dynamic shared memory); `loads` also
@@ -33,9 +35,11 @@ sys.path.insert(0, HERE)
 VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alone takes >= 85% of the full time
                 "serial": 0.15,        # loads + math within 15% of full -> the two sides do not overlap
                 "pattern": 0.75,       # loads below 75% of the copy bandwidth -> the access pattern costs
-                "warps": 1.15}         # loads 15%+ faster with more warps -> loads are latency-bound
+                "warps": 1.15,         # loads 15%+ faster with more warps -> loads are latency-bound
+                "gap": 0.75}           # (2026-11-30, after run 1) a variant that removes >= 75% of full - math
+                                       # names the loads whose latency the math waits for
 
-MODES = {"full": 0, "loads": 1, "math": 2}
+MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4}
 
 # CUDA driver enums
 _FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
@@ -68,6 +72,19 @@ def verdict(full: float, loads: float, math: float, loads_bw: float, copy_bw: fl
         else:
             out.append(f"mixed: loads {loads / full:.0%}, math {math / full:.0%}, sum {(loads + math) / full:.0%} "
                        "of the kernel: profile the full kernel (ncu source counters)")
+    return out
+
+
+def gap_shares(full: float, math: float, scales_l1: float, codes_l1: float) -> list[str]:
+    """How much of the time the math waits for memory (full - math) each L1 variant removes."""
+    gap = full - math
+    if gap <= 0:
+        return [f"full ({full:.1f} us) is not above math ({math:.1f} us): no memory wait to split"]
+    out = []
+    for name, t in (("scale loads", scales_l1), ("code loads", codes_l1)):
+        share = (full - t) / gap
+        tag = " -> the math waits for these" if share >= VERDICT_BARS["gap"] else ""
+        out.append(f"{name} from L1 remove {share:.0%} of the {gap:.1f} us the math waits for memory{tag}")
     return out
 
 
@@ -267,7 +284,9 @@ def report(r: dict) -> list[str]:
                        f"{v['smem static']} / {v['smem dyn']} |")
     nat = rows.get("loads@natural", {}).get("us")
     out += ["", *("- " + s for s in verdict(rows["full"]["us"], rows["loads"]["us"], rows["math"]["us"],
-                                            rows["loads"]["GB/s"], rows["copy"]["GB/s"], nat)), ""]
+                                            rows["loads"]["GB/s"], rows["copy"]["GB/s"], nat)),
+            *("- " + s for s in gap_shares(rows["full"]["us"], rows["math"]["us"], rows["scales@L1"]["us"],
+                                            rows["codes@L1"]["us"])), ""]
     return out
 
 
