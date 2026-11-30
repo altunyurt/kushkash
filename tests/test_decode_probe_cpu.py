@@ -87,5 +87,10 @@ def test_scale_verdict_bars():
 
 def test_default_variants_skip_the_decided_ones():
     a = dp.parse_args([])
-    assert "q-pad" not in a.variants and "touch2" in a.variants
+    assert "q-pad" not in a.variants and "touch2" not in a.variants and "stage" in a.variants
     assert "q-reg" in dp.parse_args(["--variants", "all"]).variants
+
+
+def test_fix_verdict_bars():
+    v = dp.fix_verdict(505.0, 440.0, 470.0, 490.0)
+    assert "PASS" in v[0] and "PASS" in v[1] and "below the bar" in v[2]

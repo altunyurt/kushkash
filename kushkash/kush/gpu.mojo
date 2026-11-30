@@ -26,7 +26,7 @@ from std.math import exp
 from std.memory import stack_allocation, bitcast
 from std.sys import inlined_assembly, size_of
 from max.gpu import thread_idx, block_idx, barrier, syncwarp
-from max.gpu.memory import AddressSpace
+from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, load, CacheOperation
 from max.gpu.primitives import warp
 from max.gpu.compute.mma import mma, ld_matrix
 from kush.quant import PAGE, row_bytes, qparams, qcode, pack4, off_vq, off_ks, off_kb, off_vs, off_vb, fwht_scale
@@ -512,7 +512,7 @@ def _kphys[D: Int, BITS: Int, kt: Int](tid: Int) -> Int:
 
 
 @always_inline
-def _load_page_tc[D: Int, BITS: Int](
+def _load_page_tc[D: Int, BITS: Int, CG: Bool = False](
     rec: I8P, lane: Int,
     kw: Pointer[UInt32, MutUntrackedOrigin], vw: Pointer[UInt32, MutUntrackedOrigin],
 ):
@@ -520,19 +520,28 @@ def _load_page_tc[D: Int, BITS: Int](
     V: 512-byte slabs, lane L takes bytes 16L.. of slab j -> vw[j*4 ..] (token row j*RPI + L // CH, 16-byte chunk
     L % CH, CH = DC // 16 chunks per row): every load instruction reads 512 contiguous bytes. (One row per lane, the
     earlier layout, read 16 bytes per 64-byte row per instruction: 2x the sectors, ncu A100.) All loads 16-byte,
-    issued together."""
+    issued together. CG (decode_probe MODE 13 / 14): the loads skip L1 (ld.global.cg), the codes are never reused."""
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     var g = lane // 4
     var tid = lane % 4
     comptime for nt in range(4):
         comptime for c in range(NC):
-            var w4 = rec.unsafe_offset((nt * 8 + g) * DC + c * 64 + tid * 16).unsafe_bitcast[UInt32]().unsafe_load[width=4, alignment=16]()
+            var kp = rec.unsafe_offset((nt * 8 + g) * DC + c * 64 + tid * 16).unsafe_bitcast[UInt32]()
+            var w4: SIMD[DType.uint32, 4]
+            comptime if CG:
+                w4 = load[4, cache_policy=CacheOperation.GLOBAL, alignment=16](kp)
+            else:
+                w4 = kp.unsafe_load[width=4, alignment=16]()
             comptime for j in range(4):
                 kw[unsafe_offset=(nt * NC + c) * 4 + j] = w4[j]
     var vp = rec.unsafe_offset(off_vq[D, BITS]() + lane * 16).unsafe_bitcast[UInt32]()
     comptime for j in range(DC // 16):
-        var v4 = vp.unsafe_load[width=4, alignment=16](j * 128)
+        var v4: SIMD[DType.uint32, 4]
+        comptime if CG:
+            v4 = load[4, cache_policy=CacheOperation.GLOBAL, alignment=16](vp.unsafe_offset(j * 128))
+        else:
+            v4 = vp.unsafe_load[width=4, alignment=16](j * 128)
         comptime for k in range(4):
             vw[unsafe_offset=j * 4 + k] = v4[k]
 
@@ -593,6 +602,21 @@ def _touch_scales[D: Int, BITS: Int](rec: I8P, lane: Int) -> UInt32:
     return 0
 
 
+@always_inline
+def _issue_scales[D: Int, BITS: Int](rec: I8P, dst: Pointer[Int8, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+                                     lane: Int, ok: Bool):
+    """decode_probe MODE 12: cp.async of a page's scale block (4 * D + 4 * PAGE bytes) into a warp's shared slot, one
+    commit group; ok False commits an empty group so the group count stays uniform."""
+    comptime NSC = (4 * D + 4 * PAGE) // 16
+    if ok:
+        comptime for i in range((NSC + WARP - 1) // WARP):
+            var c = i * WARP + lane
+            if c < NSC:
+                async_copy[16](rec.unsafe_offset(off_ks[D, BITS]() + c * 16).unsafe_address_space_cast[AddressSpace.GLOBAL](),
+                               dst.unsafe_offset(c * 16))
+    async_copy_commit_group()
+
+
 def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0](
     q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
     cache: I8P, block_stride: Int32, head_stride: Int32,
@@ -608,7 +632,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
     ahead (with its codes); 6 = q read from bank-conflict-free shared copies in step 1; 7 = 6 with the fp16 q
     fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
-    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead."""
+    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 = the scale
+    block staged through shared memory with cp.async one page ahead; 13 = codes loaded past L1 (ld.global.cg) + 10;
+    14 = codes past L1 + 5."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -705,13 +731,21 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     var sink = UInt32(0)                                # MODE 1: keeps the loads alive
     comptime if PREFETCH:
         if lp < rng[1]:
-            _load_page_tc[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane, kn, vn)
-            comptime if MODE == 5:
+            _load_page_tc[D, BITS, MODE == 13 or MODE == 14](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane, kn, vn)
+            comptime if MODE == 5 or MODE == 14:
                 _prefetch_scales_l1[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane)
     var touch = UInt32(0)                               # MODE 10 / 11: scale lines loaded ahead, consumed later
-    comptime if MODE == 10 or MODE == 11:
+    comptime if MODE == 10 or MODE == 11 or MODE == 13:
         if lp < rng[1]:
             touch = _touch_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride), lane)
+    # MODE 12: per-warp double buffer for the scale block, filled by cp.async one page ahead
+    comptime SB = 4 * D + 4 * P
+    var ssl = stage_all.unsafe_bitcast[Int8]()
+    var kpg = 0
+    comptime if MODE == 12:
+        ssl = stack_allocation[NW * 2 * SB, Int8, address_space=AddressSpace.SHARED, alignment=16]()
+        _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(lp, max(rng[1] - 1, 0))]), h, block_stride, head_stride),
+                               ssl.unsafe_offset(w_id * 2 * SB), lane, lp < rng[1])
     var touch_b = UInt32(0)                             # MODE 11: the second page ahead
     comptime if MODE == 11:
         if lp + NW < rng[1]:
@@ -742,10 +776,10 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 vw[unsafe_offset=i] = vn[unsafe_offset=i]
             if nxt < rng[1]:
                 var nrec = _rec(cache, _blk[MODE](bt, nxt, first), h, block_stride, head_stride)
-                _load_page_tc[D, BITS](nrec, lane, kn, vn)
-                comptime if MODE == 5:
+                _load_page_tc[D, BITS, MODE == 13 or MODE == 14](nrec, lane, kn, vn)
+                comptime if MODE == 5 or MODE == 14:
                     _prefetch_scales_l1[D, BITS](nrec, lane)
-                comptime if MODE == 10:
+                comptime if MODE == 10 or MODE == 13:
                     sink += touch                       # last page's touch: long back by now
                     touch = _touch_scales[D, BITS](nrec, lane)
             comptime if MODE == 11:
@@ -756,6 +790,18 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                         _rec(cache, Int(bt[unsafe_offset=nxt + NW]), h, block_stride, head_stride), lane)
         else:
             _load_page_tc[D, BITS](rec, lane, kw, vw)
+
+        comptime if MODE == 12:                         # next page's scales in flight; this page's have landed
+            _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(nxt, rng[1] - 1)]), h, block_stride, head_stride),
+                                   ssl.unsafe_offset(w_id * 2 * SB + ((kpg + 1) % 2) * SB), lane, nxt < rng[1])
+            async_copy_wait_group(Int32(1))
+            syncwarp()
+            var sb = ssl.unsafe_offset(w_id * 2 * SB + (kpg % 2) * SB)
+            ksp = sb.unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+            kbp = sb.unsafe_offset(2 * D).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+            vsp = sb.unsafe_offset(4 * D).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+            vbp = sb.unsafe_offset(4 * D + 2 * P).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+            kpg += 1
 
         comptime if MODE == 1:                          # the same global loads as steps 1 and 4, no math
             var x = UInt32(0)
@@ -916,7 +962,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
 
     comptime if MODE == 1:
         o[unsafe_offset=0] += Float32(Int(sink & 1))
-    comptime if MODE == 10 or MODE == 11:               # keeps the touch loads; changes no output in practice
+    comptime if MODE == 10 or MODE == 11 or MODE == 13: # keeps the touch loads; changes no output in practice
         if sink + touch + touch_b == UInt32(0x9E3779B9):
             o[unsafe_offset=0] += 1
 

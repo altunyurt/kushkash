@@ -17,6 +17,9 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     v-scales@L1  MODE 9: v scale / bias (step 4) from the warp's first page, k scale / bias real
     touch1     MODE 10: full+pf with real cached loads (one word per scale line) instead of the prefetch hint
     touch2     MODE 11: touch1 two pages ahead
+    stage      MODE 12: the scale block staged through shared memory with cp.async, one page ahead
+    cg+touch   MODE 13: code loads past L1 (ld.global.cg) + touch1
+    cg+pf      MODE 14: code loads past L1 + full+pf
     copy     torch copy of a buffer as large as the cache: what this GPU's DRAM gives a plain stream
 
 `loads` and `math` run at the real kernel's blocks per SM (pinned with unused dynamic shared memory); `loads` also
@@ -53,12 +56,14 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "step": 0.75,          # (after run 5) k- or v-scales@L1 removing >= 75% of full - scales@L1 names
                                        # the step that waits (1: k scale / bias, 4: v scale / bias)
                 "touch": 0.95,         # touch1 <= 95% of full -> real loads work where the prefetch hint did not
-                "distance": 0.98}      # touch2 <= 98% of touch1 -> loading two pages ahead matters
+                "distance": 0.98,      # touch2 <= 98% of touch1 -> loading two pages ahead matters
+                "stage": 0.90,         # (after ncu run 7) stage <= 90% of full -> production candidate
+                "cg": 0.95}            # cg+touch / cg+pf <= 95% of full -> the code stream evicts the scales
 
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
-         "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11}
-SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2")     # same values as full, other timing
-DEFAULT_SKIP = ("q-pad", "q-reg")                                    # decided in run 5; --variants all runs them
+         "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "stage": 12, "cg+touch": 13, "cg+pf": 14}
+SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2", "stage", "cg+touch", "cg+pf")   # same values as full
+DEFAULT_SKIP = ("q-pad", "q-reg", "k-scales@L1", "v-scales@L1", "touch2")   # decided in runs 5-6; --variants all
 
 # CUDA driver enums
 _FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
@@ -125,6 +130,15 @@ def scale_verdict(full: float, s_l1: float, k_l1: float, v_l1: float, t1: float,
     out.append(f"two pages ahead: {t2:.1f} vs {t1:.1f} us ({t2 / t1 - 1:+.1%}): "
                + ("PASS" if t2 <= b["distance"] * t1 else f"below the bar (<= {b['distance']:.0%} of touch1)"))
     return out
+
+
+def fix_verdict(full: float, stage: float, cg_touch: float, cg_pf: float) -> list[str]:
+    b = VERDICT_BARS
+    line = lambda name, t, bar: (f"{name}: {t:.1f} vs {full:.1f} us ({t / full - 1:+.1%}): "
+                                 + ("PASS" if t <= bar * full else f"below the bar (<= {bar:.0%} of full)"))
+    return [line("scales staged in shared memory (cp.async)", stage, b["stage"]),
+            line("codes past L1 + real early scale loads", cg_touch, b["cg"]),
+            line("codes past L1 + prefetch hint", cg_pf, b["cg"])]
 
 
 def q_verdict(full: float, pad: float, reg: float) -> list[str]:
@@ -359,8 +373,11 @@ def report(r: dict) -> list[str]:
             *("- " + s for s in gap_shares(rows["full"]["us"], rows["math"]["us"], rows["scales@L1"]["us"],
                                             rows["codes@L1"]["us"])),
             "- " + prefetch_verdict(rows["full"]["us"], rows["full+pf"]["us"]),
-            *("- " + s for s in scale_verdict(rows["full"]["us"], rows["scales@L1"]["us"], rows["k-scales@L1"]["us"],
-                                               rows["v-scales@L1"]["us"], rows["touch1"]["us"], rows["touch2"]["us"])),
+            *(("- " + s for s in scale_verdict(rows["full"]["us"], rows["scales@L1"]["us"], rows["k-scales@L1"]["us"],
+                                                rows["v-scales@L1"]["us"], rows["touch1"]["us"], rows["touch2"]["us"]))
+              if "touch2" in rows else ()),
+            *("- " + s for s in fix_verdict(rows["full"]["us"], rows["stage"]["us"], rows["cg+touch"]["us"],
+                                             rows["cg+pf"]["us"])),
             *(("- " + s for s in q_verdict(rows["full"]["us"], rows["q-pad"]["us"], rows["q-reg"]["us"]))
               if "q-pad" in rows else ()),
             *per_round, ""]
@@ -397,8 +414,7 @@ def parse_args(argv=None):
     ap.add_argument("--out", help="also write the report (markdown) here")
     a = ap.parse_args(argv)
     a.shape = a.shape or [(128, 4096), (16, 16384)]
-    need = ("full", "loads", "math", "scales@L1", "codes@L1", "full+pf", "k-scales@L1", "v-scales@L1", "touch1",
-            "touch2")
+    need = ("full", "loads", "math", "scales@L1", "codes@L1", "full+pf", "stage", "cg+touch", "cg+pf")
     if a.variants == "all":
         a.variants = tuple(MODES)
     elif a.variants == "default":
