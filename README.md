@@ -45,7 +45,9 @@ Throughput is output tokens/s with the queue kept full (2,048-token prompts, 2,0
 one whole wave: every request in flight finishes and is replaced once, so each cache type is measured over the same
 mix of prompt processing and generation. One run per setting.
 
-kushkash int4 vs vLLM's 16-bit cache, by setup and GPU (vLLM version in brackets; the tables below give details):
+kushkash int4 vs vLLM's 16-bit cache, by setup and GPU (vLLM version in brackets). Details below cover the L4 row,
+the RTX PRO 6000 at vLLM 0.31 and the A100 Qwen3-8B-AWQ cell; the other cells are benchmark-book runs
+([chapter 04](#check-the-claims-on-your-own-gpu)) with no further detail here.
 
 | Setup | L4 | RTX PRO 6000 | A100 80 GB |
 |---|---|---|---|
@@ -73,7 +75,7 @@ kushkash int4 vs vLLM's 16-bit cache, by setup and GPU (vLLM version in brackets
   GSM8K on these weights: [AWQ weights](#on-awq-4-bit-weights).
 - Not included: vLLM's `nvfp4` cache (needs compute capability 10.x, such as a B200; this GPU is 12.0).
 - **On an A100 80 GB (vLLM 0.34, 400 W cap): 1.68x.** 16-bit vs kushkash int4: 112 vs 384 requests in flight,
-  59 vs 120 ms per step, 1,914 vs 3,218 tok/s. The int4 step is 2.05x the 16-bit step there, against 1.52x in the
+  58.5 vs 119.8 ms per step, 1,914 vs 3,218 tok/s. The int4 step is 2.05x the 16-bit step there, against 1.52x in the
   table above (vLLM 0.31; both calculated). The vLLM 0.34 run on this GPU recorded no step times, so the version's
   share of that gap is Unknown, and so is the cause on the A100 (dequantization compute or memory traffic).
 
