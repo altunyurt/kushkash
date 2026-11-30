@@ -24,7 +24,7 @@ PTXAS = {(256, 4, 7, 2): 50160, (256, 4, 8, 2): 51840, (256, 4, 7, 1): 30912, (2
 def test_decode_smem_matches_ptxas(key):
     D, bits, G, nw = key
     est = GpuConfig(D, bits, G, "float16", "sm_80").decode_smem(nw)
-    assert 0 <= PTXAS[key] - est <= 16          # ptxas rounds each allocation up to its alignment
+    assert est == PTXAS[key]
 
 
 @pytest.mark.parametrize("arch", ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120"])
@@ -33,7 +33,7 @@ def test_decode_smem_matches_ptxas(key):
 @pytest.mark.parametrize("G", range(1, 13))
 def test_warps_fit_static_shared_memory(arch, D, bits, G):
     cfg = GpuConfig(D, bits, G, "float16", arch)
-    assert cfg.decode_smem(cfg.warps) + 16 <= SMEM_LIMIT
+    assert cfg.decode_smem(cfg.warps) <= SMEM_LIMIT
 
 
 def test_int4_scale_staging_drops_d256_g7_g8_to_one_warp():

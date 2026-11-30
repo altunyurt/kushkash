@@ -639,7 +639,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
-    comptime assert MODE != 12, "decode_probe MODE 12 is retired (it equalled MODE 0, now it would equal MODE 15)"
+    comptime assert 0 <= MODE <= 15 and MODE != 12, "decode_probe MODE: 0-11 or 13-15 (12 retired: it equalled MODE 0)"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4

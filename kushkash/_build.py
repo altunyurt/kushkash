@@ -126,8 +126,8 @@ class GpuConfig:
         D, G = self.head_dim, self.group
         if self.tensor_cores:
             smem = G * D * 6 + nw * PAGE * (D + 8) * 2 + G * PAGE * 4 + 2 * nw * G * 4   # q fp32 + fp16
-            if self.bits == 4:                       # cp.async scale staging: two slots of 4*D + 4*PAGE per warp
-                smem += nw * 2 * (4 * D + 4 * PAGE)
+            if self.bits == 4:                       # cp.async scale staging: two slots of 4*D + 4*PAGE per warp,
+                smem = -(-smem // 16) * 16 + nw * 2 * (4 * D + 4 * PAGE)   # allocated last, 16-byte aligned
             return smem
         dc = D if self.bits == 8 else D // 2
         stage = nw * PAGE * (dc // 4 + 4)
