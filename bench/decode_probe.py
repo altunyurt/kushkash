@@ -39,7 +39,7 @@ MODES = {"full": 0, "loads": 1, "math": 2}
 
 # CUDA driver enums
 _FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
-_DEV_SMEM_SM, _DEV_SMEM_OPTIN, _DEV_SMEM_RESERVED = 81, 97, 111
+_DEV_SMEM_OPTIN = 97
 
 
 def verdict(full: float, loads: float, math: float, loads_bw: float, copy_bw: float,
@@ -71,13 +71,19 @@ def verdict(full: float, loads: float, math: float, loads_bw: float, copy_bw: fl
     return out
 
 
-def pin_smem(static: int, smem_sm: int, reserved: int, optin: int, blocks: int) -> int | None:
-    """Dynamic shared memory that limits a block of `static` bytes to exactly `blocks` per SM by shared memory,
-    or None if it cannot (more than the opt-in maximum per block)."""
-    dyn = (smem_sm // blocks - reserved - static) // 256 * 256
-    if dyn < 0 or static + dyn > optin or (blocks + 1) * (static + dyn + reserved) <= smem_sm:
+def smallest(ok, lo: int, hi: int, step: int = 256) -> int | None:
+    """Smallest multiple of `step` in [lo, hi] with ok(x), for ok monotone (False ... False True ... True);
+    None if ok(hi) is False."""
+    lo, hi = lo // step, hi // step
+    if not ok(hi * step):
         return None
-    return dyn
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if ok(mid * step):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo * step
 
 
 def build(cfg, mode: int) -> tuple[str, str, tuple[str, ...]]:
@@ -127,9 +133,14 @@ def probe_kernel(device: int, spec):
                 ctypes.byref(v), self.func, block, ctypes.c_size_t(smem)), "cuOccupancyMaxActiveBlocksPerMultiprocessor")
             return v.value
 
+        def allow_smem(self, smem: int) -> None:
+            """Raise the dynamic shared memory limit (default 48 KB - static: above it launches and the
+            occupancy query both fail)."""
+            _cuda._check(_cuda._lib().cuFuncSetAttribute(self.func, _FUNC_MAX_DYN, smem), "cuFuncSetAttribute")
+
         def set_smem(self, smem: int) -> None:
             if smem:
-                _cuda._check(_cuda._lib().cuFuncSetAttribute(self.func, _FUNC_MAX_DYN, smem), "cuFuncSetAttribute")
+                self.allow_smem(smem)
             self.smem = smem
 
         def __call__(self, grid, block, *args):
@@ -177,16 +188,18 @@ def run_shape(S: int, N: int, a) -> dict:
     real = c.ops.k["decode"]
     seen = {}
 
-    def record(grid, block, *args):                     # capture the real launch, then run it
+    def record(grid, block, *args):                     # capture the real launch, run it, keep its output
         seen["launch"] = (grid, block, args)
         real(grid, block, *args)
+        torch.cuda.synchronize()
+        seen["ref"] = (out.clone(), work.clone())       # before the split-K combine rewrites out
 
     c.ops.k["decode"] = record
     c.ops.decode(q, out, c.pool[0], c.block_table, c.seq_lens[0], c.tail_idx, c.tail_k[0], c.scale, ns, work)
     c.ops.k["decode"] = real
     torch.cuda.synchronize()
     grid, block, args = seen["launch"]
-    ref = (out.clone(), work.clone())
+    ref = seen["ref"]
     nbytes = c.memory().quantized_bytes
 
     ks = {}
@@ -203,7 +216,7 @@ def run_shape(S: int, N: int, a) -> dict:
             raise SystemExit("decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel's output")
         print(f"  {S} x {N}: {name} ok", flush=True)
     target = ks["full"].blocks_per_sm(block, 0)
-    smem_sm, optin, res = (dev_attr(x, dev) for x in (_DEV_SMEM_SM, _DEV_SMEM_OPTIN, _DEV_SMEM_RESERVED))
+    optin = dev_attr(_DEV_SMEM_OPTIN, dev)
     rows = {}
 
     def time(name: str, k, smem: int):
@@ -217,9 +230,12 @@ def run_shape(S: int, N: int, a) -> dict:
     for name, k in ks.items():
         smem = 0
         if k.blocks_per_sm(block, 0) != target:
-            smem = pin_smem(k.attr(_FUNC_SHARED), smem_sm, res, optin, target)
+            room = optin - k.attr(_FUNC_SHARED)
+            k.allow_smem(room)
+            smem = smallest(lambda d: k.blocks_per_sm(block, d) <= target, 0, room)
             if smem is None or k.blocks_per_sm(block, smem) != target:
-                print(f"  {name}: cannot pin to {target} blocks/SM; timed at its own occupancy")
+                print(f"  {name}: cannot pin to {target} blocks/SM (natural {k.blocks_per_sm(block, 0)}, "
+                      f"opt-in smem {optin}, static {k.attr(_FUNC_SHARED)}); timed at its own occupancy")
                 smem = 0
         time(name, k, smem)
     if ks["loads"].blocks_per_sm(block, 0) != target:
