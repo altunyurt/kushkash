@@ -182,7 +182,7 @@ def run_shape(S: int, N: int, a) -> dict:
     # the decode call of c.attend(0, q), with every buffer held here for the whole run (attend's q and out are
     # temporaries: launching on their addresses later reads freed memory)
     q = rotate(torch.randn(S, hkv * G, D, device="cuda", dtype=a.dtype), c.rot, c.kdtype).contiguous()
-    out = torch.empty_like(q)
+    out = torch.zeros_like(q)                       # zeros: with split-K > 1 decode leaves out untouched
     ns = c.ops.splits(S, hkv, N // 32)
     work = torch.zeros(max(1, S * hkv * ns * G * (2 + D)), dtype=torch.float32, device="cuda")
     real = c.ops.k["decode"]
@@ -212,8 +212,12 @@ def run_shape(S: int, N: int, a) -> dict:
             torch.cuda.synchronize()
         except Exception as e:
             raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
-        if name == "full" and not (torch.equal(out, ref[0]) and torch.equal(work, ref[1])):
-            raise SystemExit("decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel's output")
+        if name == "full":
+            bad = [f"{n} (max |diff| {(x.float() - r.float()).abs().max().item():.3g})"
+                   for n, x, r in (("out", out, ref[0]), ("work", work, ref[1])) if not torch.equal(x, r)]
+            if bad:
+                raise SystemExit(f"decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel: "
+                                 f"{', '.join(bad)} differ (split-K {grid[2]})")
         print(f"  {S} x {N}: {name} ok", flush=True)
     target = ks["full"].blocks_per_sm(block, 0)
     optin = dev_attr(_DEV_SMEM_OPTIN, dev)
