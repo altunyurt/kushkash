@@ -196,9 +196,11 @@ def test_chapters_run_on_made_up_results(tmp_path, monkeypatch):
 def test_u1_note_branches():
     """A U1 FAIL names its cause only as far as the background counts show it."""
     cell = next(c.source for c in code_cells(BOOK / "06_under_load.ipynb") if "def u1_note" in c.source)
+    fn = next(n for n in ast.parse(cell).body if isinstance(n, ast.FunctionDef) and n.name == "u1_note")
     ns = {}
-    exec(cell[cell.index("def u1_note"):cell.index("\n\n\np = ")], ns)
+    exec(ast.get_source_segment(cell, fn), ns)
     note = ns["u1_note"]
-    assert "not recorded" in note(None, 118) and "not recorded" in note(27, 0)
+    assert "not recorded" in note(None, 118) and "not recorded" in note(27, None)
+    assert "documented effect" in note(0, 118)                  # 0 is a recorded count, not a missing one
     assert "documented effect" in note(27, 118)
     assert "may not apply" in note(27, 40)

@@ -602,7 +602,7 @@ import ppl_load as PL
 
 
 def u1_note(bg_auto, bg_kush4):                     # why a U1 FAIL happened, as far as the counts tell
-    if not bg_auto or not bg_kush4:
+    if bg_auto is None or bg_kush4 is None:         # 0 is a recorded count (no room for background)
         return "background counts not recorded for this run: rerun chapter 06 to see whether step size explains it"
     if bg_kush4 > 2 * bg_auto:
         return (f"kush4 ran next to {bg_kush4} requests (auto {bg_auto}): smaller prefill chunks, the README's "
