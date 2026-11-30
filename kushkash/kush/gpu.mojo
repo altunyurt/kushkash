@@ -605,7 +605,7 @@ def _touch_scales[D: Int, BITS: Int](rec: I8P, lane: Int) -> UInt32:
 @always_inline
 def _issue_scales[D: Int, BITS: Int](rec: I8P, dst: Pointer[Int8, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
                                      lane: Int, ok: Bool):
-    """decode_probe MODE 12: cp.async of a page's scale block (4 * D + 4 * PAGE bytes) into a warp's shared slot, one
+    """cp.async of a page's scale block (4 * D + 4 * PAGE bytes) into a warp's shared slot (kush_decode_tc, int4), one
     commit group; ok False commits an empty group so the group count stays uniform."""
     comptime NSC = (4 * D + 4 * PAGE) // 16
     if ok:
@@ -625,16 +625,17 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     n_splits: Int32, part_ml: F32P, part_o: F32P,
 ):
     """grid (S, Hkv, n_splits), block NW warps. Split z owns a contiguous page range; warps
-    take pages w, w+NW, ... (int4 prefetches the next page into registers).
+    take pages w, w+NW, ... (int4 prefetches the next page's codes into registers and copies its scale block into
+    shared memory with cp.async).
     MODE (diagnostics only, bench/decode_probe.py; outputs are wrong for MODE != 0): 1 = the page loop issues
     every global load of a page (codes, scales, block table) and skips the math; 2 = full math, every page of a
     warp read from that warp's first page (L1-resident); 3 = real codes, scales from the first page; 4 = codes
     from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
     ahead (with its codes); 6 = q read from bank-conflict-free shared copies in step 1; 7 = 6 with the fp16 q
     fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
-    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 = the scale
-    block staged through shared memory with cp.async one page ahead; 13 = codes loaded past L1 (ld.global.cg) + 10;
-    14 = codes past L1 + 5."""
+    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 = 0 (the scale
+    staging, a probe variant before it became the default); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes
+    past L1 + 5; 15 = 0 without the scale staging (the kernel before it). 1-11, 13, 14 vary that older kernel."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -647,6 +648,11 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     comptime VS = D + 8                           # padded fp16 row stride: conflict-free ldmatrix
     comptime HALF = 1 << (BITS - 1)
     comptime PREFETCH = BITS == 4
+    # int4: the next page's scale block (k scale / bias, v scale / bias) is copied into this warp's shared slot with
+    # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
+    # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
+    # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
+    comptime STG = PREFETCH and (MODE == 0 or MODE == 12)
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
     comptime CH = DC // 16                            # 16-byte V chunks per token row
@@ -738,11 +744,11 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     comptime if MODE == 10 or MODE == 11 or MODE == 13:
         if lp < rng[1]:
             touch = _touch_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride), lane)
-    # MODE 12: per-warp double buffer for the scale block, filled by cp.async one page ahead
+    # STG: per-warp double buffer for the scale block, filled by cp.async one page ahead
     comptime SB = 4 * D + 4 * P
     var ssl = stage_all.unsafe_bitcast[Int8]()
     var kpg = 0
-    comptime if MODE == 12:
+    comptime if STG:
         ssl = stack_allocation[NW * 2 * SB, Int8, address_space=AddressSpace.SHARED, alignment=16]()
         _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(lp, max(rng[1] - 1, 0))]), h, block_stride, head_stride),
                                ssl.unsafe_offset(w_id * 2 * SB), lane, lp < rng[1])
@@ -791,7 +797,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
         else:
             _load_page_tc[D, BITS](rec, lane, kw, vw)
 
-        comptime if MODE == 12:                         # next page's scales in flight; this page's have landed
+        comptime if STG:                         # next page's scales in flight; this page's have landed
             _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(nxt, rng[1] - 1)]), h, block_stride, head_stride),
                                    ssl.unsafe_offset(w_id * 2 * SB + ((kpg + 1) % 2) * SB), lane, nxt < rng[1])
             async_copy_wait_group(Int32(1))

@@ -85,10 +85,17 @@ def test_scale_verdict_bars():
     assert "this step waits" not in v[0] + v[1] and "below the bar" in v[2] and "below the bar" in v[3]
 
 
-def test_default_variants_skip_the_decided_ones():
+def test_default_variants():
     a = dp.parse_args([])
-    assert "q-pad" not in a.variants and "touch2" not in a.variants and "stage" in a.variants
+    assert a.variants == ("full", "old", "loads", "math")
     assert "q-reg" in dp.parse_args(["--variants", "all"]).variants
+
+
+def test_staged_verdict_bars():
+    assert "A100 bar PASS" in dp.staged_verdict(430.5, 505.5) and "no regression" in dp.staged_verdict(430.5, 505.5)
+    v = dp.staged_verdict(525.0, 505.0)
+    assert "not met" in v and "REGRESSION" in v
+    assert "no regression" in dp.staged_verdict(515.0, 505.0)
 
 
 def test_fix_verdict_bars():
