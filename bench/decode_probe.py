@@ -166,8 +166,14 @@ def run_shape(S: int, N: int, a) -> dict:
     for t0 in range(0, N, chunk):
         k = torch.randn(S, hkv, min(chunk, N - t0), D, device="cuda", dtype=a.dtype)
         c.write(0, k, k)
-    q = torch.randn(S, hkv * G, D, device="cuda", dtype=a.dtype)
+    from kushkash.cache import rotate
     cfg, dev = c.ops.cfg, torch.cuda.current_device()
+    # the decode call of c.attend(0, q), with every buffer held here for the whole run (attend's q and out are
+    # temporaries: launching on their addresses later reads freed memory)
+    q = rotate(torch.randn(S, hkv * G, D, device="cuda", dtype=a.dtype), c.rot, c.kdtype).contiguous()
+    out = torch.empty_like(q)
+    ns = c.ops.splits(S, hkv, N // 32)
+    work = torch.zeros(max(1, S * hkv * ns * G * (2 + D)), dtype=torch.float32, device="cuda")
     real = c.ops.k["decode"]
     seen = {}
 
@@ -176,13 +182,26 @@ def run_shape(S: int, N: int, a) -> dict:
         real(grid, block, *args)
 
     c.ops.k["decode"] = record
-    c.attend(0, q)
+    c.ops.decode(q, out, c.pool[0], c.block_table, c.seq_lens[0], c.tail_idx, c.tail_k[0], c.scale, ns, work)
     c.ops.k["decode"] = real
     torch.cuda.synchronize()
     grid, block, args = seen["launch"]
+    ref = (out.clone(), work.clone())
     nbytes = c.memory().quantized_bytes
 
-    ks = {name: probe_kernel(dev, build(cfg, m)) for name, m in MODES.items()}
+    ks = {}
+    for name, m in MODES.items():                       # one checked eager launch each: a fault names its variant
+        k = ks[name] = probe_kernel(dev, build(cfg, m))
+        out.zero_()
+        work.zero_()
+        k(grid, block, *args)
+        try:
+            torch.cuda.synchronize()
+        except Exception as e:
+            raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
+        if name == "full" and not (torch.equal(out, ref[0]) and torch.equal(work, ref[1])):
+            raise SystemExit("decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel's output")
+        print(f"  {S} x {N}: {name} ok", flush=True)
     target = ks["full"].blocks_per_sm(block, 0)
     smem_sm, optin, res = (dev_attr(x, dev) for x in (_DEV_SMEM_SM, _DEV_SMEM_OPTIN, _DEV_SMEM_RESERVED))
     rows = {}
@@ -210,7 +229,7 @@ def run_shape(S: int, N: int, a) -> dict:
     y = torch.empty_like(x)
     tc = timeit(graphed(lambda: y.copy_(x)), a.iters)
     rows["copy"] = {"us": tc, "GB/s": 2 * nbytes / tc / 1e3}
-    del x, y, c
+    del x, y, c, q, out, work, ref
     torch.cuda.empty_cache()
     return {"shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
             "rows": rows}
