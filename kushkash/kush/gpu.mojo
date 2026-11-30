@@ -595,7 +595,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     every global load of a page (codes, scales, block table) and skips the math; 2 = full math, every page of a
     warp read from that warp's first page (L1-resident); 3 = real codes, scales from the first page; 4 = codes
     from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
-    ahead (with its codes)."""
+    ahead (with its codes); 6 = q read from bank-conflict-free shared copies in step 1; 7 = 6 with the fp16 q
+    fragments held in registers."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -645,6 +646,33 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
         qh[unsafe_offset=i] = qsm[unsafe_offset=i].cast[DType.float16]()
     barrier()
     var vst = stage_all.unsafe_offset(w_id * STAGE)
+
+    # MODE 6 / 7 (probe): step 1 reads q from bank-conflict-free copies. Unpadded, a lane's 16-byte qsm load and
+    # 8-byte qh load hit the banks of the other q rows (rows are 512 / 256 B apart) and of tid +- 2 (128 B apart):
+    # 6 + 3 extra wavefronts per k-tile, 72 per page (ncu on the A100: 73). qsp pads 4 floats per 32 and rows to
+    # RSQ (RSQ / 4 = 2 mod 8): the 8 lanes of each 16-byte phase use 8 different bank groups; qhp pads rows to
+    # D + 4 halfs (row offset = 1 bank pair): the 16 lanes of each 8-byte phase use 16 different bank pairs.
+    comptime QP = MODE == 6 or MODE == 7
+    comptime QL = D + D // 8
+    comptime RSQ = QL + 4 * ((2 - (QL // 4) % 8 + 8) % 8)
+    comptime RSH = D + 4
+    var qsp = qsm
+    var qhp = qh
+    comptime if QP:
+        qsp = stack_allocation[G * RSQ, Float32, address_space=AddressSpace.SHARED, alignment=16]()
+        qhp = stack_allocation[G * RSH, Float16, address_space=AddressSpace.SHARED, alignment=16]()
+        for i in range(Int(thread_idx.x), G * D, NW * WARP):
+            var gi = i // D
+            var di = i % D
+            qsp[unsafe_offset=gi * RSQ + di + 4 * (di // 32)] = qsm[unsafe_offset=i]
+            qhp[unsafe_offset=gi * RSH + di] = qh[unsafe_offset=i]
+        barrier()
+    # MODE 7: this lane's q * sm fp16 fragments live in registers for the whole page loop (KT * 4 halfs)
+    var qreg = stack_allocation[KT * 4 if MODE == 7 else 4, Float16]()
+    comptime if MODE == 7:
+        comptime for kt in range(KT):
+            qreg.unsafe_store(kt * 4, qh.unsafe_load[width=4, alignment=8](gq * D + _kphys[D, BITS, kt](tid))
+                              if hv else SIMD[DType.float16, 4](0))
 
     var o = stack_allocation[MT * 4, Float32]()        # O^T accumulators (dim, head) per lane
     comptime for i in range(MT * 4):
@@ -721,8 +749,18 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 comptime kt = kg * 4 + j
                 comptime assert _kphys[D, BITS, kt](0) == _kphys[D, BITS, kg * 4](0) + 4 * j, "k-tile group not contiguous"
                 var kb4 = kb16.slice[4, offset=4 * j]().cast[DType.float32]()
-                var q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j) if hv else SIMD[DType.float32, 4](0)
-                var qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j) if hv else SIMD[DType.float16, 4](0)
+                var q4: SIMD[DType.float32, 4]
+                var qh4: SIMD[DType.float16, 4]
+                comptime if QP:
+                    var dd = base0 + 4 * j
+                    q4 = qsp.unsafe_load[width=4, alignment=16](gq * RSQ + dd + 4 * (dd // 32)) if hv else SIMD[DType.float32, 4](0)
+                    comptime if MODE == 7:
+                        qh4 = qreg.unsafe_load[width=4](kt * 4)
+                    else:
+                        qh4 = qhp.unsafe_load[width=4, alignment=8](gq * RSH + dd) if hv else SIMD[DType.float16, 4](0)
+                else:
+                    q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j) if hv else SIMD[DType.float32, 4](0)
+                    qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j) if hv else SIMD[DType.float16, 4](0)
                 var a4 = qh4 * ks16.slice[4, offset=4 * j]()
                 afr.unsafe_store(kt * 8, SIMD[DType.float16, 8](a4[0], a4[1], 0, 0, a4[2], a4[3], 0, 0))
                 kbs4 = q4.fma(kb4, kbs4)

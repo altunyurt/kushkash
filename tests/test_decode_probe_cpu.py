@@ -29,5 +29,49 @@ def test_gap_shares_split_the_memory_wait():
 
 
 def test_prefetch_verdict_bar():
-    assert "PASS" in dp.prefetch_verdict(585.7, 520.0)
-    assert "below the bar" in dp.prefetch_verdict(585.7, 540.0)
+    assert "PASS" in dp.prefetch_verdict(585.4, 505.5)
+    assert "below the bar" in dp.prefetch_verdict(585.4, 540.0)
+
+
+def _kphys(D, kt, tid):                                     # kushkash/kush/gpu.mojo _kphys
+    HT = D // 32
+    if kt < HT:
+        return (kt // 4) * 64 + tid * 16 + (kt % 4) * 4
+    return D // 2 + ((kt - HT) // 4) * 64 + tid * 16 + ((kt - HT) % 4) * 4
+
+
+def _wavefronts(addrs, width):
+    """Shared-memory wavefronts of one warp load (sm_80 rule: 16-byte accesses in 8-lane phases, 8-byte in
+    16-lane phases; per phase, the most distinct 4-byte words that share a bank)."""
+    per, total = {16: 8, 8: 16}[width], 0
+    for p in range(0, 32, per):
+        banks = {}
+        for a in addrs[p:p + per]:
+            for w in range(a // 4, (a + width) // 4):
+                banks.setdefault(w % 32, set()).add(w)
+        total += max(len(v) for v in banks.values())
+    return total
+
+
+def test_qpad_layout_reaches_the_phase_minimum():
+    """MODE 6's q copies (gpu.mojo: RSQ, RSH, d + 4 * (d // 32)): every step-1 load of a page takes the minimum
+    wavefronts (16-byte: 4, 8-byte: 2) for every G and D; the unpadded layout does not."""
+    for D in (128, 256):
+        QL = D + D // 8
+        RSQ, RSH = QL + 4 * ((2 - (QL // 4) % 8 + 8) % 8), D + 4
+        for G in range(1, 9):
+            pad = raw = 0
+            for kt in range(D // 16):
+                lanes = [(min(l // 4, G - 1), _kphys(D, kt, l % 4)) for l in range(32)]
+                pad += _wavefronts([4 * (g * RSQ + d + 4 * (d // 32)) for g, d in lanes], 16)
+                pad += _wavefronts([2 * (g * RSH + d) for g, d in lanes], 8)
+                raw += _wavefronts([4 * (g * D + d) for g, d in lanes], 16)
+                raw += _wavefronts([2 * (g * D + d) for g, d in lanes], 8)
+            assert pad == 6 * (D // 16), (D, G, pad)
+            assert raw > pad, (D, G, raw)
+
+
+def test_q_verdict_bars():
+    v = dp.q_verdict(505.5, 470.0, 450.0)
+    assert "PASS" in v[0] and "PASS" in v[1]
+    assert "below the bar" in dp.q_verdict(505.5, 495.0, 494.0)[0]

@@ -11,6 +11,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     scales@L1  MODE 3: the real kernel with each page's scales read from the warp's first page (codes real)
     codes@L1   MODE 4: the real kernel with each page's codes read from the warp's first page (scales real)
     full+pf    MODE 5: the real kernel plus an L1 prefetch of the next page's scales, issued with its codes
+    q-pad      MODE 6: the real kernel with step 1 reading q from bank-conflict-free shared copies
+    q-reg      MODE 7: q-pad with the fp16 q fragments in registers
     copy     torch copy of a buffer as large as the cache: what this GPU's DRAM gives a plain stream
 
 `loads` and `math` run at the real kernel's blocks per SM (pinned with unused dynamic shared memory); `loads` also
@@ -25,7 +27,9 @@ Nsight Compute, one variant at a time (only the timed graph replays are profiled
 import argparse
 import ctypes
 import os
+import statistics
 import sys
+import time
 import tempfile
 from pathlib import Path
 
@@ -39,9 +43,11 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "warps": 1.15,         # loads 15%+ faster with more warps -> loads are latency-bound
                 "gap": 0.75,           # (after run 1) a variant that removes >= 75% of full - math names the
                                        # loads whose latency the math waits for
-                "prefetch": 0.90}      # (after run 2) full+pf <= 90% of full -> worth making the default
+                "prefetch": 0.90,      # (after run 2) with prefetch <= 90% of without -> worth the default
+                "q-pad": 0.95,         # (after ncu on math) q-pad <= 95% of full -> worth the default
+                "q-reg": 0.97}         # q-reg <= 97% of q-pad -> registers worth it too
 
-MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5}
+MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7}
 
 # CUDA driver enums
 _FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
@@ -90,10 +96,18 @@ def gap_shares(full: float, math: float, scales_l1: float, codes_l1: float) -> l
     return out
 
 
-def prefetch_verdict(full: float, pf: float) -> str:
-    ok = pf <= VERDICT_BARS["prefetch"] * full
-    return (f"L1 prefetch of the next page's scales: {pf:.1f} vs {full:.1f} us ({pf / full - 1:+.1%}): "
-            + ("PASS, worth making the default" if ok else f"below the bar (<= {VERDICT_BARS['prefetch']:.0%} of full)"))
+def prefetch_verdict(no_pf: float, pf: float) -> str:
+    ok = pf <= VERDICT_BARS["prefetch"] * no_pf
+    return (f"L1 prefetch of the next page's scales: {pf:.1f} us with, {no_pf:.1f} without ({pf / no_pf - 1:+.1%}): "
+            + ("PASS" if ok else f"below the bar (<= {VERDICT_BARS['prefetch']:.0%} of without)"))
+
+
+def q_verdict(full: float, pad: float, reg: float) -> list[str]:
+    b = VERDICT_BARS
+    return [f"conflict-free q reads: {pad:.1f} vs {full:.1f} us ({pad / full - 1:+.1%}): "
+            + ("PASS" if pad <= b["q-pad"] * full else f"below the bar (<= {b['q-pad']:.0%} of full)"),
+            f"q fragments in registers on top: {reg:.1f} vs {pad:.1f} us ({reg / pad - 1:+.1%}): "
+            + ("PASS" if reg <= b["q-reg"] * pad else f"below the bar (<= {b['q-reg']:.0%} of q-pad)")]
 
 
 def smallest(ok, lo: int, hi: int, step: int = 256) -> int | None:
@@ -237,25 +251,23 @@ def run_shape(S: int, N: int, a) -> dict:
             torch.cuda.synchronize()
         except Exception as e:
             raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
+        if name in ("full+pf", "q-pad", "q-reg"):       # same values, other timing: outputs must match exactly
+            got = (out.clone(), work.clone())
         if name == "full":
             bad = [f"{n} (max |diff| {(x.float() - r.float()).abs().max().item():.3g})"
                    for n, x, r in (("out", out, ref[0]), ("work", work, ref[1])) if not torch.equal(x, r)]
             if bad:
                 raise SystemExit(f"decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel: "
                                  f"{', '.join(bad)} differ (split-K {grid[2]})")
+        if name in ("full+pf", "q-pad", "q-reg") and not (torch.equal(got[0], full_out[0])
+                                                         and torch.equal(got[1], full_out[1])):
+            raise SystemExit(f"decode_probe: variant {name!r} gives different output from full")
+        if name == "full":
+            full_out = (out.clone(), work.clone())
         print(f"  {S} x {N}: {name} ok", flush=True)
     target = ks["full"].blocks_per_sm(block, 0)
     optin = dev_attr(_DEV_SMEM_OPTIN, dev)
-    rows = {}
-
-    def time(name: str, k, smem: int):
-        k.set_smem(smem)
-        bps = k.blocks_per_sm(block, smem)
-        f = lambda: k(grid, block, *args)
-        t = timeit(graphed(f), a.iters, a.profile == name)
-        rows[name] = {"us": t, "GB/s": nbytes / t / 1e3, "blocks/SM": bps, "regs": k.attr(_FUNC_REGS),
-                      "smem static": k.attr(_FUNC_SHARED), "smem dyn": smem}
-
+    plan = []
     for name, k in ks.items():
         smem = 0
         if k.blocks_per_sm(block, 0) != target:
@@ -266,36 +278,64 @@ def run_shape(S: int, N: int, a) -> dict:
                 print(f"  {name}: cannot pin to {target} blocks/SM (natural {k.blocks_per_sm(block, 0)}, "
                       f"opt-in smem {optin}, static {k.attr(_FUNC_SHARED)}); timed at its own occupancy")
                 smem = 0
-        time(name, k, smem)
+        plan.append((name, k, smem))
     if ks["loads"].blocks_per_sm(block, 0) != target:
-        time("loads@natural", ks["loads"], 0)
+        plan.append(("loads@natural", ks["loads"], 0))
 
+    # graphs first, then rounds over all variants (order reversed every other round): clock / power drift during
+    # a run hits every variant alike instead of the last ones (run 2 on the A100 ended at 1155 MHz, run 3 at 1380)
+    rows, graphs = {}, {}
+    for name, k, smem in plan:
+        k.set_smem(smem)                                # baked into the graph's launch
+        rows[name] = {"blocks/SM": k.blocks_per_sm(block, smem), "regs": k.attr(_FUNC_REGS),
+                      "smem static": k.attr(_FUNC_SHARED), "smem dyn": smem}
+        graphs[name] = graphed(lambda k=k: k(grid, block, *args))
     x = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
     y = torch.empty_like(x)
-    tc = timeit(graphed(lambda: y.copy_(x)), a.iters)
-    rows["copy"] = {"us": tc, "GB/s": 2 * nbytes / tc / 1e3}
-    del x, y, c, q, out, work, ref
+    graphs["copy"] = graphed(lambda: y.copy_(x))
+    rows["copy"] = {}
+    # warm-up: the A100 idles at 210 MHz and takes a while to reach its boost clock. Runs 1-3 timed `full` first,
+    # during that ramp (585 us; 498 us warm), which made the scale prefetch look like -13.6% (warm: -1.5%).
+    t_end = time.monotonic() + a.warmup
+    while time.monotonic() < t_end:
+        for g in graphs.values():
+            g()
+        torch.cuda.synchronize()
+    times = {n: [] for n in graphs}
+    for r in range(a.rounds):
+        for n in (list(graphs) if r % 2 == 0 else list(reversed(graphs))):
+            times[n].append(timeit(graphs[n], a.iters, a.profile == n and r == 0))
+    for n, ts in times.items():
+        t = statistics.median(ts)
+        rows[n].update({"us": t, "spread": (max(ts) - min(ts)) / t, "rounds": ts,
+                        "GB/s": (2 if n == "copy" else 1) * nbytes / t / 1e3})
+    del x, y, c, q, out, work, ref, graphs
     torch.cuda.empty_cache()
     return {"shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
-            "rows": rows}
+            "rows": rows, "rounds": a.rounds}
 
 
 def report(r: dict) -> list[str]:
     rows = r["rows"]
     out = [f"## {r['shape']}  ({r['kernel']}, grid {r['grid']}, split-K {r['split-K']})", "",
-           "| variant | us | GB/s | blocks/SM | regs | smem static / dyn |", "|---|---|---|---|---|---|"]
+           f"| variant | us (median of {r['rounds']}) | spread | GB/s | blocks/SM | regs | smem static / dyn |",
+           "|---|---|---|---|---|---|---|"]
     for name, v in rows.items():
         if name == "copy":
-            out.append(f"| copy (read + write) | {v['us']:.1f} | {v['GB/s']:.0f} | | | |")
+            out.append(f"| copy (read + write) | {v['us']:.1f} | {v['spread']:.1%} | {v['GB/s']:.0f} | | | |")
         else:
-            out.append(f"| {name} | {v['us']:.1f} | {v['GB/s']:.0f} | {v['blocks/SM']} | {v['regs']} | "
-                       f"{v['smem static']} / {v['smem dyn']} |")
+            out.append(f"| {name} | {v['us']:.1f} | {v['spread']:.1%} | {v['GB/s']:.0f} | {v['blocks/SM']} | "
+                       f"{v['regs']} | {v['smem static']} / {v['smem dyn']} |")
     nat = rows.get("loads@natural", {}).get("us")
+    per_round = ["", "<details><summary>per round (us)</summary>", "",
+                 *(f"- {n}: " + ", ".join(f"{t:.1f}" for t in v["rounds"]) for n, v in rows.items()), "", "</details>"]
     out += ["", *("- " + s for s in verdict(rows["full"]["us"], rows["loads"]["us"], rows["math"]["us"],
                                             rows["loads"]["GB/s"], rows["copy"]["GB/s"], nat)),
             *("- " + s for s in gap_shares(rows["full"]["us"], rows["math"]["us"], rows["scales@L1"]["us"],
                                             rows["codes@L1"]["us"])),
-            "- " + prefetch_verdict(rows["full"]["us"], rows["full+pf"]["us"]), ""]
+            "- " + prefetch_verdict(rows["full"]["us"], rows["full+pf"]["us"]),
+            *("- " + s for s in q_verdict(rows["full"]["us"], rows["q-pad"]["us"], rows["q-reg"]["us"])),
+            *per_round, ""]
     return out
 
 
@@ -310,6 +350,8 @@ def parse_args(argv=None):
     ap.add_argument("--bits", type=int, choices=[4, 8], default=4)
     ap.add_argument("--dtype", choices=["float16", "bfloat16"], default="float16")
     ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--rounds", type=int, default=5, help="interleaved rounds over all variants; median reported")
+    ap.add_argument("--warmup", type=float, default=5.0, help="seconds of replaying every variant before timing")
     ap.add_argument("--profile", choices=[*MODES, "loads@natural"],
                     help="cudaProfilerStart / Stop around this variant's timed replays only (for ncu)")
     ap.add_argument("--out", help="also write the report (markdown) here")
