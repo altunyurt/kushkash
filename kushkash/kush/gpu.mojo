@@ -582,6 +582,17 @@ def _prefetch_scales_l1[D: Int, BITS: Int](rec: I8P, lane: Int):
         inlined_assembly["prefetch.global.L1 [$0];", NoneType, constraints="l", has_side_effect=True](p)
 
 
+@always_inline
+def _touch_scales[D: Int, BITS: Int](rec: I8P, lane: Int) -> UInt32:
+    """A real (cached) 4-byte load from each 128-byte line of a page's scale block, lanes 0-4: unlike
+    prefetch.global.L1 the hardware cannot drop it. The value is folded into a sink one page later."""
+    comptime SB = 4 * D + 4 * PAGE
+    if lane * 128 < SB:
+        var p = rec.unsafe_offset(off_ks[D, BITS]() + lane * 128)
+        return inlined_assembly["ld.global.ca.u32 $0, [$1];", UInt32, constraints="=r,l", has_side_effect=True](p)
+    return 0
+
+
 def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0](
     q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
     cache: I8P, block_stride: Int32, head_stride: Int32,
@@ -596,7 +607,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     warp read from that warp's first page (L1-resident); 3 = real codes, scales from the first page; 4 = codes
     from the first page, real scales; 5 = the real kernel plus an L1 prefetch of each page's scales one page
     ahead (with its codes); 6 = q read from bank-conflict-free shared copies in step 1; 7 = 6 with the fp16 q
-    fragments held in registers."""
+    fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
+    page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -696,18 +708,33 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
             _load_page_tc[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane, kn, vn)
             comptime if MODE == 5:
                 _prefetch_scales_l1[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane)
+    var touch = UInt32(0)                               # MODE 10 / 11: scale lines loaded ahead, consumed later
+    comptime if MODE == 10 or MODE == 11:
+        if lp < rng[1]:
+            touch = _touch_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride), lane)
+    var touch_b = UInt32(0)                             # MODE 11: the second page ahead
+    comptime if MODE == 11:
+        if lp + NW < rng[1]:
+            touch_b = _touch_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=lp + NW]), h, block_stride, head_stride), lane)
     while lp < rng[1]:
         var nxt = lp + NW
         var rec = _rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride)
-        var srec = rec                                  # scales' record (differs only in MODE 3 / 4)
+        var krec = rec                                  # scales' records (differ only in MODE 3 / 4 / 8 / 9)
+        var vrec = rec
         comptime if MODE == 3:
-            srec = _rec(cache, Int(bt[unsafe_offset=first]), h, block_stride, head_stride)
+            krec = _rec(cache, Int(bt[unsafe_offset=first]), h, block_stride, head_stride)
+            vrec = krec
         comptime if MODE == 4:
-            srec = _rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride)
-        var ksp = srec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
-        var kbp = srec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
-        var vsp = srec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
-        var vbp = srec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
+            krec = _rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride)
+            vrec = krec
+        comptime if MODE == 8:
+            krec = _rec(cache, Int(bt[unsafe_offset=first]), h, block_stride, head_stride)
+        comptime if MODE == 9:
+            vrec = _rec(cache, Int(bt[unsafe_offset=first]), h, block_stride, head_stride)
+        var ksp = krec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
+        var kbp = krec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
+        var vsp = vrec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
+        var vbp = vrec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
         comptime if PREFETCH:
             comptime for i in range(NKW):
                 kw[unsafe_offset=i] = kn[unsafe_offset=i]
@@ -718,6 +745,15 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 _load_page_tc[D, BITS](nrec, lane, kn, vn)
                 comptime if MODE == 5:
                     _prefetch_scales_l1[D, BITS](nrec, lane)
+                comptime if MODE == 10:
+                    sink += touch                       # last page's touch: long back by now
+                    touch = _touch_scales[D, BITS](nrec, lane)
+            comptime if MODE == 11:
+                if nxt + NW < rng[1]:
+                    sink += touch
+                    touch = touch_b
+                    touch_b = _touch_scales[D, BITS](
+                        _rec(cache, Int(bt[unsafe_offset=nxt + NW]), h, block_stride, head_stride), lane)
         else:
             _load_page_tc[D, BITS](rec, lane, kw, vw)
 
@@ -880,6 +916,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
 
     comptime if MODE == 1:
         o[unsafe_offset=0] += Float32(Int(sink & 1))
+    comptime if MODE == 10 or MODE == 11:               # keeps the touch loads; changes no output in practice
+        if sink + touch + touch_b == UInt32(0x9E3779B9):
+            o[unsafe_offset=0] += 1
 
     # merge warps; scratch aliases the V staging buffers
     barrier()

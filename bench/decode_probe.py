@@ -12,7 +12,11 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     codes@L1   MODE 4: the real kernel with each page's codes read from the warp's first page (scales real)
     full+pf    MODE 5: the real kernel plus an L1 prefetch of the next page's scales, issued with its codes
     q-pad      MODE 6: the real kernel with step 1 reading q from bank-conflict-free shared copies
-    q-reg      MODE 7: q-pad with the fp16 q fragments in registers
+    q-reg      MODE 7: q-pad with the fp16 q fragments in registers (q-pad / q-reg: only with --variants all)
+    k-scales@L1  MODE 8: k scale / bias (step 1) from the warp's first page, v scale / bias real
+    v-scales@L1  MODE 9: v scale / bias (step 4) from the warp's first page, k scale / bias real
+    touch1     MODE 10: full+pf with real cached loads (one word per scale line) instead of the prefetch hint
+    touch2     MODE 11: touch1 two pages ahead
     copy     torch copy of a buffer as large as the cache: what this GPU's DRAM gives a plain stream
 
 `loads` and `math` run at the real kernel's blocks per SM (pinned with unused dynamic shared memory); `loads` also
@@ -45,9 +49,16 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                                        # loads whose latency the math waits for
                 "prefetch": 0.90,      # (after run 2) with prefetch <= 90% of without -> worth the default
                 "q-pad": 0.95,         # (after ncu on math) q-pad <= 95% of full -> worth the default
-                "q-reg": 0.97}         # q-reg <= 97% of q-pad -> registers worth it too
+                "q-reg": 0.97,         # q-reg <= 97% of q-pad -> registers worth it too (run 5: -0.6% / +8.9%, no)
+                "step": 0.75,          # (after run 5) k- or v-scales@L1 removing >= 75% of full - scales@L1 names
+                                       # the step that waits (1: k scale / bias, 4: v scale / bias)
+                "touch": 0.95,         # touch1 <= 95% of full -> real loads work where the prefetch hint did not
+                "distance": 0.98}      # touch2 <= 98% of touch1 -> loading two pages ahead matters
 
-MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7}
+MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
+         "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11}
+SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2")     # same values as full, other timing
+DEFAULT_SKIP = ("q-pad", "q-reg")                                    # decided in run 5; --variants all runs them
 
 # CUDA driver enums
 _FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
@@ -100,6 +111,20 @@ def prefetch_verdict(no_pf: float, pf: float) -> str:
     ok = pf <= VERDICT_BARS["prefetch"] * no_pf
     return (f"L1 prefetch of the next page's scales: {pf:.1f} us with, {no_pf:.1f} without ({pf / no_pf - 1:+.1%}): "
             + ("PASS" if ok else f"below the bar (<= {VERDICT_BARS['prefetch']:.0%} of without)"))
+
+
+def scale_verdict(full: float, s_l1: float, k_l1: float, v_l1: float, t1: float, t2: float) -> list[str]:
+    b, out, gap = VERDICT_BARS, [], full - s_l1
+    if gap > 0:
+        for name, t in (("k scale / bias (step 1)", k_l1), ("v scale / bias (step 4)", v_l1)):
+            share = (full - t) / gap
+            out.append(f"{name} from L1 removes {share:.0%} of the {gap:.1f} us all scales from L1 remove"
+                       + (" -> this step waits" if share >= b["step"] else ""))
+    out.append(f"real loads of the next page's scale lines: {t1:.1f} vs {full:.1f} us ({t1 / full - 1:+.1%}): "
+               + ("PASS" if t1 <= b["touch"] * full else f"below the bar (<= {b['touch']:.0%} of full)"))
+    out.append(f"two pages ahead: {t2:.1f} vs {t1:.1f} us ({t2 / t1 - 1:+.1%}): "
+               + ("PASS" if t2 <= b["distance"] * t1 else f"below the bar (<= {b['distance']:.0%} of touch1)"))
+    return out
 
 
 def q_verdict(full: float, pad: float, reg: float) -> list[str]:
@@ -242,7 +267,7 @@ def run_shape(S: int, N: int, a) -> dict:
     nbytes = c.memory().quantized_bytes
 
     ks = {}
-    for name, m in MODES.items():                       # one checked eager launch each: a fault names its variant
+    for name, m in ((n, m) for n, m in MODES.items() if n in a.variants):   # checked eager launch: a fault names it
         k = ks[name] = probe_kernel(dev, build(cfg, m))
         out.zero_()
         work.zero_()
@@ -251,7 +276,7 @@ def run_shape(S: int, N: int, a) -> dict:
             torch.cuda.synchronize()
         except Exception as e:
             raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
-        if name in ("full+pf", "q-pad", "q-reg"):       # same values, other timing: outputs must match exactly
+        if name in SAME_OUTPUT:
             got = (out.clone(), work.clone())
         if name == "full":
             bad = [f"{n} (max |diff| {(x.float() - r.float()).abs().max().item():.3g})"
@@ -259,7 +284,7 @@ def run_shape(S: int, N: int, a) -> dict:
             if bad:
                 raise SystemExit(f"decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel: "
                                  f"{', '.join(bad)} differ (split-K {grid[2]})")
-        if name in ("full+pf", "q-pad", "q-reg") and not (torch.equal(got[0], full_out[0])
+        if name in SAME_OUTPUT and not (torch.equal(got[0], full_out[0])
                                                          and torch.equal(got[1], full_out[1])):
             raise SystemExit(f"decode_probe: variant {name!r} gives different output from full")
         if name == "full":
@@ -334,13 +359,26 @@ def report(r: dict) -> list[str]:
             *("- " + s for s in gap_shares(rows["full"]["us"], rows["math"]["us"], rows["scales@L1"]["us"],
                                             rows["codes@L1"]["us"])),
             "- " + prefetch_verdict(rows["full"]["us"], rows["full+pf"]["us"]),
-            *("- " + s for s in q_verdict(rows["full"]["us"], rows["q-pad"]["us"], rows["q-reg"]["us"])),
+            *("- " + s for s in scale_verdict(rows["full"]["us"], rows["scales@L1"]["us"], rows["k-scales@L1"]["us"],
+                                               rows["v-scales@L1"]["us"], rows["touch1"]["us"], rows["touch2"]["us"])),
+            *(("- " + s for s in q_verdict(rows["full"]["us"], rows["q-pad"]["us"], rows["q-reg"]["us"]))
+              if "q-pad" in rows else ()),
             *per_round, ""]
     return out
 
 
+def parse_shape(s: str) -> tuple[int, int]:
+    """'S,N' -> (S, N), as bench_decode.parse_shape (that module imports torch)."""
+    try:
+        S, N = (int(x) for x in s.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--shape takes S,N (e.g. 128,4096), got {s!r}") from None
+    if S < 1 or N < 1:
+        raise argparse.ArgumentTypeError(f"--shape needs S >= 1 and N >= 1, got {s!r}")
+    return S, N
+
+
 def parse_args(argv=None):
-    from bench_decode import parse_shape
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--shape", type=parse_shape, action="append", metavar="S,N",
                     help="S sequences of N cached tokens (repeatable; default 128,4096 and 16,16384)")
@@ -352,11 +390,27 @@ def parse_args(argv=None):
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--rounds", type=int, default=5, help="interleaved rounds over all variants; median reported")
     ap.add_argument("--warmup", type=float, default=5.0, help="seconds of replaying every variant before timing")
+    ap.add_argument("--variants", default="default",
+                    help="comma-separated variants, 'default' (all but " + ", ".join(DEFAULT_SKIP) + ") or 'all'")
     ap.add_argument("--profile", choices=[*MODES, "loads@natural"],
                     help="cudaProfilerStart / Stop around this variant's timed replays only (for ncu)")
     ap.add_argument("--out", help="also write the report (markdown) here")
     a = ap.parse_args(argv)
     a.shape = a.shape or [(128, 4096), (16, 16384)]
+    need = ("full", "loads", "math", "scales@L1", "codes@L1", "full+pf", "k-scales@L1", "v-scales@L1", "touch1",
+            "touch2")
+    if a.variants == "all":
+        a.variants = tuple(MODES)
+    elif a.variants == "default":
+        a.variants = tuple(n for n in MODES if n not in DEFAULT_SKIP)
+    else:
+        a.variants = tuple(v.strip() for v in a.variants.split(","))
+        bad = [v for v in a.variants if v not in MODES]
+        if bad:
+            ap.error(f"unknown variants {bad}; known: {', '.join(MODES)}")
+    missing = [v for v in need if v not in a.variants]
+    if missing:
+        ap.error(f"the report needs {', '.join(missing)}")
     return a
 
 

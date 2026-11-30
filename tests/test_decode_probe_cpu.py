@@ -75,3 +75,17 @@ def test_q_verdict_bars():
     v = dp.q_verdict(505.5, 470.0, 450.0)
     assert "PASS" in v[0] and "PASS" in v[1]
     assert "below the bar" in dp.q_verdict(505.5, 495.0, 494.0)[0]
+
+
+def test_scale_verdict_bars():
+    v = dp.scale_verdict(505.5, 421.1, 430.0, 500.0, 470.0, 455.0)
+    assert "this step waits" in v[0] and "this step waits" not in v[1]
+    assert "PASS" in v[2] and "PASS" in v[3]
+    v = dp.scale_verdict(505.5, 421.1, 480.0, 480.0, 500.0, 499.0)
+    assert "this step waits" not in v[0] + v[1] and "below the bar" in v[2] and "below the bar" in v[3]
+
+
+def test_default_variants_skip_the_decided_ones():
+    a = dp.parse_args([])
+    assert "q-pad" not in a.variants and "touch2" in a.variants
+    assert "q-reg" in dp.parse_args(["--variants", "all"]).variants
