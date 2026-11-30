@@ -1,0 +1,270 @@
+"""Why does the decode kernel stop short of DRAM bandwidth? Splits kush_decode_tc into its memory side and its
+math side and times each at the same occupancy as the real kernel (tensor-core int4 / int8 path only).
+
+    python bench/decode_probe.py                                   # 128 x 4096 and 16 x 16384, Qwen3-8B shape
+    python bench/decode_probe.py --shape 128,4096 --group 7        # Qwen2.5-7B grouping
+
+Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX that serving uses):
+    full     MODE 0: the real kernel
+    loads    MODE 1: every global load of every page (codes, scales, block table), no math
+    math     MODE 2: all the math, every page of a warp read from its first page (L1-resident)
+    copy     torch copy of a buffer as large as the cache: what this GPU's DRAM gives a plain stream
+
+`loads` and `math` run at the real kernel's blocks per SM (pinned with unused dynamic shared memory); `loads` also
+runs at its natural occupancy (fewer registers -> more warps). The verdict applies bars fixed in this file
+(VERDICT_BARS) before any run.
+
+Nsight Compute, one variant at a time (only the timed graph replays are profiled):
+
+    ncu --profile-from-start off --kernel-name regex:kush_decode --launch-count 1 --set full \\
+        --import-source yes python bench/decode_probe.py --shape 128,4096 --profile math > ncu_math.txt
+"""
+import argparse
+import ctypes
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+# bars, fixed before the first run (2026-11-30). Times are kernel times at the real kernel's occupancy.
+VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alone takes >= 85% of the full time
+                "serial": 0.15,        # loads + math within 15% of full -> the two sides do not overlap
+                "pattern": 0.75,       # loads below 75% of the copy bandwidth -> the access pattern costs
+                "warps": 1.15}         # loads 15%+ faster with more warps -> loads are latency-bound
+
+MODES = {"full": 0, "loads": 1, "math": 2}
+
+# CUDA driver enums
+_FUNC_SHARED, _FUNC_REGS, _FUNC_MAX_DYN = 1, 4, 8
+_DEV_SMEM_SM, _DEV_SMEM_OPTIN, _DEV_SMEM_RESERVED = 81, 97, 111
+
+
+def verdict(full: float, loads: float, math: float, loads_bw: float, copy_bw: float,
+            loads_natural: float | None = None) -> list[str]:
+    """Reading of one shape's times (microseconds) and bandwidths (GB/s) against VERDICT_BARS."""
+    b, out = VERDICT_BARS, []
+    if loads >= b["explains"] * full:
+        out.append(f"memory side: loads alone take {loads / full:.0%} of the kernel")
+        if loads_bw < b["pattern"] * copy_bw:
+            out.append(f"  loads reach {loads_bw / copy_bw:.0%} of a plain copy: the access pattern / memory pipe "
+                       "caps it, not the math")
+        else:
+            out.append(f"  loads reach {loads_bw / copy_bw:.0%} of a plain copy: DRAM itself is near its limit")
+        if loads_natural is not None:
+            if loads >= b["warps"] * loads_natural:
+                out.append(f"  more warps speed loads up {loads / loads_natural:.2f}x: latency-bound loads "
+                           "(more requests in flight would help)")
+            else:
+                out.append(f"  more warps: {loads / loads_natural:.2f}x: not latency-bound by warp count")
+    if math >= b["explains"] * full:
+        out.append(f"math side: math alone takes {math / full:.0%} of the kernel (dependency chains / issue)")
+    if not out:
+        if abs(loads + math - full) <= b["serial"] * full:
+            out.append(f"no overlap: loads + math = {(loads + math) / full:.0%} of the kernel; the prefetch does "
+                       "not hide the loads")
+        else:
+            out.append(f"mixed: loads {loads / full:.0%}, math {math / full:.0%}, sum {(loads + math) / full:.0%} "
+                       "of the kernel: profile the full kernel (ncu source counters)")
+    return out
+
+
+def pin_smem(static: int, smem_sm: int, reserved: int, optin: int, blocks: int) -> int | None:
+    """Dynamic shared memory that limits a block of `static` bytes to exactly `blocks` per SM by shared memory,
+    or None if it cannot (more than the opt-in maximum per block)."""
+    dyn = (smem_sm // blocks - reserved - static) // 256 * 256
+    if dyn < 0 or static + dyn > optin or (blocks + 1) * (static + dyn + reserved) <= smem_sm:
+        return None
+    return dyn
+
+
+def build(cfg, mode: int) -> tuple[str, str, tuple[str, ...]]:
+    """PTX of kush_decode_tc[..., mode] for cfg (cached like the package kernels)."""
+    from kushkash import _build as B
+    inst = cfg.kernels()["decode"]
+    if not inst.startswith("kush_decode_tc["):
+        raise SystemExit(f"decode_probe: {cfg} uses the CUDA-core kernel; the probe covers kush_decode_tc only")
+    inst = inst[:-1] + f", {mode}]"
+    out = B.cache_root() / f"probe-{B._key(repr(cfg), str(mode), files=('quant.mojo', 'gpu.mojo'))}"
+    path = out / "decode.ptx"
+    if not path.exists():
+        out.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=out))
+        body = f'    print(String(compile_info[{inst}, emission_kind="asm", target=T]()))\n'
+        for arch in dict.fromkeys((cfg.arch, "sm_80")):            # same fallback as the package build
+            (tmp / "gen.mojo").write_text(B._GEN.format(arch=arch, body=body))
+            try:
+                text = B._run([B.mojo_exe(), "run", "-I", str(B.PKG_DIR), str(tmp / "gen.mojo")], cwd=tmp)
+                break
+            except B.BuildError:
+                if arch == "sm_80":
+                    raise
+        (tmp / "decode.ptx").write_text(text)
+        (tmp / "decode.ptx").replace(path)
+    text = path.read_text()
+    m = B._ENTRY.search(text)
+    src = (B.MOJO_DIR / "gpu.mojo").read_text()
+    return str(path), m.group(1), B.param_types("kush_decode_tc", B._PARAM.findall(m.group(2)),
+                                                 B.mojo_param_types(src, "kush_decode_tc"))
+
+
+def probe_kernel(device: int, spec):
+    from kushkash import _cuda
+
+    class Probe(_cuda.Kernel):
+        smem = 0
+
+        def attr(self, a: int) -> int:
+            v = ctypes.c_int()
+            _cuda._check(_cuda._lib().cuFuncGetAttribute(ctypes.byref(v), a, self.func), "cuFuncGetAttribute")
+            return v.value
+
+        def blocks_per_sm(self, block: int, smem: int) -> int:
+            v = ctypes.c_int()
+            _cuda._check(_cuda._lib().cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                ctypes.byref(v), self.func, block, ctypes.c_size_t(smem)), "cuOccupancyMaxActiveBlocksPerMultiprocessor")
+            return v.value
+
+        def set_smem(self, smem: int) -> None:
+            if smem:
+                _cuda._check(_cuda._lib().cuFuncSetAttribute(self.func, _FUNC_MAX_DYN, smem), "cuFuncSetAttribute")
+            self.smem = smem
+
+        def __call__(self, grid, block, *args):
+            self.st.pack_into(self.buf, 0, *args)
+            _cuda._check(self.launch(self.func, grid[0], grid[1], grid[2], block, 1, 1, self.smem,
+                                     _cuda._raw_stream(self.device), self.params, None), f"launch {self.name}")
+
+    return Probe(device, *spec)
+
+
+def dev_attr(a: int, device: int) -> int:
+    from kushkash import _cuda
+    v, d = ctypes.c_int(), ctypes.c_int()
+    _cuda._check(_cuda._lib().cuDeviceGet(ctypes.byref(d), device), "cuDeviceGet")
+    _cuda._check(_cuda._lib().cuDeviceGetAttribute(ctypes.byref(v), a, d), "cuDeviceGetAttribute")
+    return v.value
+
+
+def sm_clock() -> str:
+    import torch
+    try:
+        return f"{torch.cuda.clock_rate()} MHz"
+    except Exception:                                   # needs pynvml
+        return "Unknown"
+
+
+def run_shape(S: int, N: int, a) -> dict:
+    import torch
+    import kushkash as kk
+    from bench_decode import timeit, graphed
+    hkv, G, D = a.hkv, a.group, a.dim
+    c = kk.KushCache(1, hkv, hkv * G, D, batch_size=S, bits=a.bits, device="cuda", dtype=a.dtype, max_length=N + 1)
+    chunk = max(1, 2 ** 28 // (S * hkv * D * 4))
+    for t0 in range(0, N, chunk):
+        k = torch.randn(S, hkv, min(chunk, N - t0), D, device="cuda", dtype=a.dtype)
+        c.write(0, k, k)
+    q = torch.randn(S, hkv * G, D, device="cuda", dtype=a.dtype)
+    cfg, dev = c.ops.cfg, torch.cuda.current_device()
+    real = c.ops.k["decode"]
+    seen = {}
+
+    def record(grid, block, *args):                     # capture the real launch, then run it
+        seen["launch"] = (grid, block, args)
+        real(grid, block, *args)
+
+    c.ops.k["decode"] = record
+    c.attend(0, q)
+    c.ops.k["decode"] = real
+    torch.cuda.synchronize()
+    grid, block, args = seen["launch"]
+    nbytes = c.memory().quantized_bytes
+
+    ks = {name: probe_kernel(dev, build(cfg, m)) for name, m in MODES.items()}
+    target = ks["full"].blocks_per_sm(block, 0)
+    smem_sm, optin, res = (dev_attr(x, dev) for x in (_DEV_SMEM_SM, _DEV_SMEM_OPTIN, _DEV_SMEM_RESERVED))
+    rows = {}
+
+    def time(name: str, k, smem: int):
+        k.set_smem(smem)
+        bps = k.blocks_per_sm(block, smem)
+        f = lambda: k(grid, block, *args)
+        t = timeit(graphed(f), a.iters, a.profile == name)
+        rows[name] = {"us": t, "GB/s": nbytes / t / 1e3, "blocks/SM": bps, "regs": k.attr(_FUNC_REGS),
+                      "smem static": k.attr(_FUNC_SHARED), "smem dyn": smem}
+
+    for name, k in ks.items():
+        smem = 0
+        if k.blocks_per_sm(block, 0) != target:
+            smem = pin_smem(k.attr(_FUNC_SHARED), smem_sm, res, optin, target)
+            if smem is None or k.blocks_per_sm(block, smem) != target:
+                print(f"  {name}: cannot pin to {target} blocks/SM; timed at its own occupancy")
+                smem = 0
+        time(name, k, smem)
+    if ks["loads"].blocks_per_sm(block, 0) != target:
+        time("loads@natural", ks["loads"], 0)
+
+    x = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+    y = torch.empty_like(x)
+    tc = timeit(graphed(lambda: y.copy_(x)), a.iters)
+    rows["copy"] = {"us": tc, "GB/s": 2 * nbytes / tc / 1e3}
+    del x, y, c
+    torch.cuda.empty_cache()
+    return {"shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
+            "rows": rows}
+
+
+def report(r: dict) -> list[str]:
+    rows = r["rows"]
+    out = [f"## {r['shape']}  ({r['kernel']}, grid {r['grid']}, split-K {r['split-K']})", "",
+           "| variant | us | GB/s | blocks/SM | regs | smem static / dyn |", "|---|---|---|---|---|---|"]
+    for name, v in rows.items():
+        if name == "copy":
+            out.append(f"| copy (read + write) | {v['us']:.1f} | {v['GB/s']:.0f} | | | |")
+        else:
+            out.append(f"| {name} | {v['us']:.1f} | {v['GB/s']:.0f} | {v['blocks/SM']} | {v['regs']} | "
+                       f"{v['smem static']} / {v['smem dyn']} |")
+    nat = rows.get("loads@natural", {}).get("us")
+    out += ["", *("- " + s for s in verdict(rows["full"]["us"], rows["loads"]["us"], rows["math"]["us"],
+                                            rows["loads"]["GB/s"], rows["copy"]["GB/s"], nat)), ""]
+    return out
+
+
+def parse_args(argv=None):
+    from bench_decode import parse_shape
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--shape", type=parse_shape, action="append", metavar="S,N",
+                    help="S sequences of N cached tokens (repeatable; default 128,4096 and 16,16384)")
+    ap.add_argument("--hkv", type=int, default=8)
+    ap.add_argument("--group", type=int, default=4)
+    ap.add_argument("--dim", type=int, default=128)
+    ap.add_argument("--bits", type=int, choices=[4, 8], default=4)
+    ap.add_argument("--dtype", choices=["float16", "bfloat16"], default="float16")
+    ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--profile", choices=[*MODES, "loads@natural"],
+                    help="cudaProfilerStart / Stop around this variant's timed replays only (for ncu)")
+    ap.add_argument("--out", help="also write the report (markdown) here")
+    a = ap.parse_args(argv)
+    a.shape = a.shape or [(128, 4096), (16, 16384)]
+    return a
+
+
+def main(argv=None):
+    import torch
+    a = parse_args(argv)
+    a.dtype = getattr(torch, a.dtype)
+    lines = [f"# decode_probe: {torch.cuda.get_device_name()}, {torch.cuda.get_device_properties(0).multi_processor_count}"
+             f" SMs, SM clock at start {sm_clock()}", ""]
+    for S, N in a.shape:
+        lines += report(run_shape(S, N, a))
+    lines.append(f"SM clock at end: {sm_clock()}")
+    text = "\n".join(lines)
+    print(text)
+    if a.out:
+        Path(a.out).write_text(text + "\n")
+
+
+if __name__ == "__main__":
+    main()

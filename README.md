@@ -758,6 +758,7 @@ Results that differ from the README's, or come from other GPUs and models, are w
 | `python bench/prefix_check.py --model M` | prefix caching with one long shared prompt (hybrid models' large blocks): hits, right keys, repeats |
 | `python bench/packed_microbench.py --max-len 4096` | prefill attention per layer (no model) |
 | `python bench/bench_decode.py [--shape 128,4096 --only kush4 --profile]` | decode kernel time, optionally vs FlashInfer; `--profile` for Nsight Compute |
+| `python bench/decode_probe.py [--shape 128,4096 --profile math]` | why the decode kernel stops short of DRAM bandwidth: its loads alone, its math alone and a plain copy, at the kernel's own occupancy |
 | `python bench/bench_e2e.py --model Qwen/Qwen2.5-1.5B-Instruct --batch 4 --prompt 8192 --new 128` | Hugging Face: kushkash vs `DynamicCache` |
 | `python bench/smoke_models.py --check-only [--top 100]` | which models kushkash would refuse, from `config.json` (no GPU) |
 | `python bench/smoke_models.py --delete-after` | does each model start and answer sanely with kushkash int4 |

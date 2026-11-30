@@ -563,7 +563,16 @@ def _rescale_ot[MT: Int](o: LF32P, ca: Float32, cb: Float32):
         o[unsafe_offset=mt * 4 + 3] *= cb
 
 
-def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
+@always_inline
+def _blk[MODE: Int](bt: I32P, lp: Int, first: Int) -> Int:
+    """Block id of page lp. MODE 2 (bench/decode_probe.py) pins every page of a warp to its first one, so the
+    page loop runs on L1-resident data."""
+    comptime if MODE == 2:
+        return Int(bt[unsafe_offset=first])
+    return Int(bt[unsafe_offset=lp])
+
+
+def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0](
     q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
     cache: I8P, block_stride: Int32, head_stride: Int32,
     tail_k: Pointer[Scalar[IN], MutAnyOrigin], tail_idx: I32P,
@@ -571,7 +580,10 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
     n_splits: Int32, part_ml: F32P, part_o: F32P,
 ):
     """grid (S, Hkv, n_splits), block NW warps. Split z owns a contiguous page range; warps
-    take pages w, w+NW, ... (int4 prefetches the next page into registers)."""
+    take pages w, w+NW, ... (int4 prefetches the next page into registers).
+    MODE (diagnostics only, bench/decode_probe.py; outputs are wrong for MODE != 0): 1 = the page loop issues
+    every global load of a page (codes, scales, block table) and skips the math; 2 = full math, every page of a
+    warp read from that warp's first page (L1-resident)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
     comptime DC = row_bytes[D, BITS]()
@@ -637,12 +649,14 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
     var vn = stack_allocation[NVW, UInt32]()
 
     var lp = rng[0] + w_id
+    var first = lp
+    var sink = UInt32(0)                                # MODE 1: keeps the loads alive
     comptime if PREFETCH:
         if lp < rng[1]:
-            _load_page_tc[D, BITS](_rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride), lane, kn, vn)
+            _load_page_tc[D, BITS](_rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride), lane, kn, vn)
     while lp < rng[1]:
         var nxt = lp + NW
-        var rec = _rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride)
+        var rec = _rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride)
         var ksp = rec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
         var kbp = rec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
         var vsp = rec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
@@ -653,9 +667,26 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             comptime for i in range(NVW):
                 vw[unsafe_offset=i] = vn[unsafe_offset=i]
             if nxt < rng[1]:
-                _load_page_tc[D, BITS](_rec(cache, Int(bt[unsafe_offset=nxt]), h, block_stride, head_stride), lane, kn, vn)
+                _load_page_tc[D, BITS](_rec(cache, _blk[MODE](bt, nxt, first), h, block_stride, head_stride), lane, kn, vn)
         else:
             _load_page_tc[D, BITS](rec, lane, kw, vw)
+
+        comptime if MODE == 1:                          # the same global loads as steps 1 and 4, no math
+            var x = UInt32(0)
+            comptime for i in range(NKW):
+                x += kw[unsafe_offset=i]
+            comptime for i in range(NVW):
+                x += vw[unsafe_offset=i]
+            comptime for kg in range(KT // 4):
+                var base0 = _kphys[D, BITS, kg * 4](tid)
+                x += bitcast[DType.uint32, 8](ksp.unsafe_load[width=16, alignment=16](base0)).reduce_add()
+                x += bitcast[DType.uint32, 8](kbp.unsafe_load[width=16, alignment=16](base0)).reduce_add()
+            comptime for nt in range(4):
+                x += bitcast[DType.uint32, 1](vsp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2))[0]
+                x += bitcast[DType.uint32, 1](vbp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2))[0]
+            sink += x
+            lp = nxt
+            continue
 
         # 1. A fragments Q' = fp16(q * sm) * k_scale in fp16 at this lane's dims; K bias dot in fp32. The 4 k-tiles of a
         #    group cover 16 contiguous dims of this lane: one 32-byte load each for k_scale and k_bias
@@ -786,6 +817,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
                 o[unsafe_offset=mt * 4 + 1] += wb * v0
                 o[unsafe_offset=mt * 4 + 2] += wa * v1
                 o[unsafe_offset=mt * 4 + 3] += wb * v1
+
+    comptime if MODE == 1:
+        o[unsafe_offset=0] += Float32(Int(sink & 1))
 
     # merge warps; scratch aliases the V staging buffers
     barrier()
