@@ -376,8 +376,9 @@ def run_shape(S: int, N: int, a) -> dict:
     ref = seen["ref"]
     nbytes = c.memory().quantized_bytes
 
-    ks, tallies = {}, {}
-    for name in a.variants:                             # checked eager launch: a fault names it
+    ks, tallies, full_out = {}, {}, None
+    # checked eager launch (a fault names it); full first: every output check compares with full's
+    for name in sorted(a.variants, key=lambda n: n != "full"):
         base, cap = split_variant(name)
         k = ks[name] = probe_kernel(dev, build(cfg, MODES[base], cap))
         out.zero_()
@@ -429,7 +430,7 @@ def run_shape(S: int, N: int, a) -> dict:
         k.set_smem(smem)                                # baked into the graph's launch
         rows[name] = {"blocks/SM": k.blocks_per_sm(block, smem), "regs": k.attr(_FUNC_REGS),
                       "smem static": k.attr(_FUNC_SHARED), "smem dyn": smem}
-        graphs[name] = graphed(lambda k=k, a=argv(name): k(grid, block, *a))
+        graphs[name] = graphed(lambda k=k, av=argv(name): k(grid, block, *av))
     x = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
     y = torch.empty_like(x)
     graphs["copy"] = graphed(lambda: y.copy_(x))
@@ -449,8 +450,6 @@ def run_shape(S: int, N: int, a) -> dict:
         t = statistics.median(ts)
         rows[n].update({"us": t, "spread": (max(ts) - min(ts)) / t, "rounds": ts,
                         "GB/s": (2 if n == "copy" else 1) * nbytes / t / 1e3})
-    del x, y, c, q, out, work, ref, graphs
-    torch.cuda.empty_cache()
     mhz = None
     for name in (n for n in a.variants if n in TALLY and grid[2] == 1):   # split-K 1: tallies go to part_ml;
                                                         # after the warm-up and the rounds: clocks are up
@@ -463,6 +462,8 @@ def run_shape(S: int, N: int, a) -> dict:
             pass
         nwarps = grid[0] * grid[1] * grid[2] * (block[0] // 32)
         tallies[name] = tally_summary(work.view(torch.int64)[: nwarps * 8].view(nwarps, 8).cpu().tolist())
+    del x, y, c, q, out, work, ref, graphs
+    torch.cuda.empty_cache()
     return {"mhz": mhz, "shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
             "rows": rows, "rounds": a.rounds, "tallies": tallies}
 
