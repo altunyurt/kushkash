@@ -370,6 +370,9 @@ def run_shape(S: int, N: int, a) -> dict:
     c.ops.k["decode"] = real
     torch.cuda.synchronize()
     grid, block, args = seen["launch"]
+    # tally variants write their cycle counts to part_ml, which the split-K 1 launch passes as 0: give them work
+    targs = (*args[:-2], work.data_ptr(), args[-1])
+    argv = lambda name: targs if name in TALLY else args
     ref = seen["ref"]
     nbytes = c.memory().quantized_bytes
 
@@ -379,11 +382,11 @@ def run_shape(S: int, N: int, a) -> dict:
         k = ks[name] = probe_kernel(dev, build(cfg, MODES[base], cap))
         out.zero_()
         work.zero_()
-        k(grid, block, *args)
+        k(grid, block, *argv(name))
         try:
             torch.cuda.synchronize()
         except Exception as e:
-            raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
+            raise SystemExit(f"decode_probe: variant {name!r} (MODE {MODES[base]}) faulted on its first launch: {e}")
         if name in TALLY and grid[2] == 1:
             if name == "tally" and not torch.equal(out, full_out[0]):
                 raise SystemExit("decode_probe: tally gives different output from full")
@@ -426,7 +429,7 @@ def run_shape(S: int, N: int, a) -> dict:
         k.set_smem(smem)                                # baked into the graph's launch
         rows[name] = {"blocks/SM": k.blocks_per_sm(block, smem), "regs": k.attr(_FUNC_REGS),
                       "smem static": k.attr(_FUNC_SHARED), "smem dyn": smem}
-        graphs[name] = graphed(lambda k=k: k(grid, block, *args))
+        graphs[name] = graphed(lambda k=k, a=argv(name): k(grid, block, *a))
     x = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
     y = torch.empty_like(x)
     graphs["copy"] = graphed(lambda: y.copy_(x))
@@ -452,7 +455,7 @@ def run_shape(S: int, N: int, a) -> dict:
     for name in (n for n in a.variants if n in TALLY and grid[2] == 1):   # split-K 1: tallies go to part_ml;
                                                         # after the warm-up and the rounds: clocks are up
         work.zero_()
-        ks[name](grid, block, *args)
+        ks[name](grid, block, *targs)
         torch.cuda.synchronize()
         try:
             mhz = float(torch.cuda.clock_rate())
