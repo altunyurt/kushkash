@@ -24,6 +24,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     no-dq      MODE 17: full without any int4 -> fp16 conversion (timing only, wrong output)
     no-mma     MODE 18: full with each mma.sync replaced by an integer op + fp32 add (timing only, wrong output)
     no-softmax MODE 19: full with the scores cast straight into P, no softmax (timing only, wrong output)
+    tally      MODE 21: full + SM cycles per page-loop stage (clock64), per warp; split-K 1 shapes only
+    tally-math MODE 20: math (pages pinned to L1) + the same cycle tallies: where the math floor goes
 
 Since the scale staging became the default, `full` is the staged kernel; scales@L1 ... cg+pf vary the old kernel and
 are compared with `old`. Default run: full, old, loads, math (+ copy, loads@natural); --variants all runs everything.
@@ -81,7 +83,10 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
          "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "cg+touch": 13, "cg+pf": 14,
          "old": 15, "no-sub": 16, "no-dq": 17, "no-mma": 18,
-         "no-softmax": 19}
+         "no-softmax": 19, "tally-math": 20, "tally": 21}
+TALLY = ("tally", "tally-math")
+STAGES = ("next codes issued", "scale block wait", "1 A frags + K bias", "2 stage V", "3 QK mma", "4 softmax",
+          "5 PV mma")
 SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2", "cg+touch", "cg+pf", "old")   # = full's values
 DEFAULT = ("full", "old", "loads", "math")
 
@@ -227,6 +232,26 @@ def stage_verdict(full: float, name: str, t: float) -> str:
             + ("PASS: this stage is the limit" if t <= bar * full else f"below the bar (<= {bar:.0%} of full)"))
 
 
+def tally_summary(t) -> dict:
+    """t: (warps, 8) uint64 rows [7 stage cycle sums..., pages]. Shares of all loop cycles, cycles per page."""
+    t = [list(map(int, r)) for r in t]
+    pages = sum(r[7] for r in t)
+    tot = [sum(r[k] for r in t) for k in range(7)]
+    loop = sum(tot)
+    busiest = max(sum(r[:7]) for r in t)
+    return {"pages": pages, "share": [x / loop if loop else 0.0 for x in tot],
+            "per_page": [x / pages if pages else 0.0 for x in tot], "loop_per_page": loop / pages if pages else 0.0,
+            "busiest_warp": busiest}
+
+
+def tally_lines(name: str, s: dict, mhz: float | None) -> list[str]:
+    out = [f"### {name}: SM cycles per page-loop stage ({s['pages']:,} pages; {s['loop_per_page']:.0f} cycles per page "
+           f"per warp" + (f"; busiest warp {s['busiest_warp'] / mhz:.1f} us at {mhz:.0f} MHz" if mhz else "") + ")",
+           "", "| stage | cycles / page | share |", "|---|---|---|"]
+    out += [f"| {n} | {c:.0f} | {sh:.1%} |" for n, c, sh in zip(STAGES, s["per_page"], s["share"])]
+    return out + [""]
+
+
 def build(cfg, mode: int, maxnreg: int | None = None) -> tuple[str, str, tuple[str, ...]]:
     """PTX of kush_decode_tc[..., mode] for cfg (cached like the package kernels); maxnreg caps its registers."""
     from kushkash import _build as B
@@ -348,7 +373,7 @@ def run_shape(S: int, N: int, a) -> dict:
     ref = seen["ref"]
     nbytes = c.memory().quantized_bytes
 
-    ks = {}
+    ks, tallies = {}, {}
     for name in a.variants:                             # checked eager launch: a fault names it
         base, cap = split_variant(name)
         k = ks[name] = probe_kernel(dev, build(cfg, MODES[base], cap))
@@ -359,6 +384,9 @@ def run_shape(S: int, N: int, a) -> dict:
             torch.cuda.synchronize()
         except Exception as e:
             raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
+        if name in TALLY and grid[2] == 1:
+            if name == "tally" and not torch.equal(out, full_out[0]):
+                raise SystemExit("decode_probe: tally gives different output from full")
         same = base in SAME_OUTPUT or (cap and base == "full")    # register caps change no arithmetic
         if same:
             got = (out.clone(), work.clone())
@@ -420,8 +448,20 @@ def run_shape(S: int, N: int, a) -> dict:
                         "GB/s": (2 if n == "copy" else 1) * nbytes / t / 1e3})
     del x, y, c, q, out, work, ref, graphs
     torch.cuda.empty_cache()
-    return {"shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
-            "rows": rows, "rounds": a.rounds}
+    mhz = None
+    for name in (n for n in a.variants if n in TALLY and grid[2] == 1):   # split-K 1: tallies go to part_ml;
+                                                        # after the warm-up and the rounds: clocks are up
+        work.zero_()
+        ks[name](grid, block, *args)
+        torch.cuda.synchronize()
+        try:
+            mhz = float(torch.cuda.clock_rate())
+        except Exception:
+            pass
+        nwarps = grid[0] * grid[1] * grid[2] * (block[0] // 32)
+        tallies[name] = tally_summary(work.view(torch.int64)[: nwarps * 8].view(nwarps, 8).cpu().tolist())
+    return {"mhz": mhz, "shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
+            "rows": rows, "rounds": a.rounds, "tallies": tallies}
 
 
 def report(r: dict) -> list[str]:
@@ -460,6 +500,9 @@ def report(r: dict) -> list[str]:
                                     rows["full"]["blocks/SM"])
               for n, v in rows.items() if n.startswith("full@r")),
             *per_round, ""]
+    mhz = r.get("mhz")
+    for n, t in r.get("tallies", {}).items():
+        out += tally_lines(n, t, mhz)
     return out
 
 

@@ -408,6 +408,20 @@ def _w_to_h4[HALF: Int](w: UInt32) -> SIMD[DType.float16, 4]:
 
 
 @always_inline
+def _clk() -> UInt64:
+    return inlined_assembly["mov.u64 $0, %clock64;", UInt64, constraints="=l", has_side_effect=True]()
+
+
+@always_inline
+def _tick[CL: Bool, K: Int](mut tacc: SIMD[DType.uint64, 8], mut t0: UInt64):
+    """decode_probe MODE 20 / 21: add the SM cycles since t0 to stage K of this warp's tally."""
+    comptime if CL:
+        var t1 = _clk()
+        tacc[K] += t1 - t0
+        t0 = t1
+
+
+@always_inline
 def _mma_or_not[MODE: Int](mut d: SIMD[DType.float32, 4], a: SIMD[DType.float16, 8], b: SIMD[DType.float16, 4],
                            c: SIMD[DType.float32, 4]):
     """mma(d, a, b, c); decode_probe MODE 18 (timing only, wrong output) replaces it with three XORs and one fp32 add
@@ -608,7 +622,7 @@ def _rescale_ot[MT: Int](o: LF32P, ca: Float32, cb: Float32):
 def _blk[MODE: Int](bt: I32P, lp: Int, first: Int) -> Int:
     """Block id of page lp for the codes. MODE 2 / 4 (bench/decode_probe.py) pin every page of a warp to its first
     one, so the codes come from L1."""
-    comptime if MODE == 2 or MODE == 4:
+    comptime if MODE == 2 or MODE == 4 or MODE == 20:
         return Int(bt[unsafe_offset=first])
     return Int(bt[unsafe_offset=lp])
 
@@ -669,11 +683,12 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
     scale staging (the kernel before it); 16 / 17 (int4, timing only) = 0 without the code offset subtract / without
     any int4 -> fp16 conversion; 18 / 19 (timing only) = 0 with each MMA replaced by an integer op + fp32 add / without
-    the softmax (scores straight into P). 1-11, 13, 14 vary that older kernel.
+    the softmax (scores straight into P); 20 / 21 = 2 / 0 tallying SM cycles per page-loop stage into part_ml
+    (split-K 1; outputs correct, part_ml overwritten). 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
-    comptime assert 0 <= MODE <= 19 and MODE != 12, "decode_probe MODE: 0-11 or 13-19 (12 retired: it equalled MODE 0)"
+    comptime assert 0 <= MODE <= 21 and MODE != 12, "decode_probe MODE: 0-11 or 13-21 (12 retired: it equalled MODE 0)"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4
@@ -688,7 +703,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and (MODE == 0 or MODE >= 16)
+    comptime STG = PREFETCH and (MODE == 0 or (MODE >= 16 and MODE != 20))
+    comptime CL = MODE == 20 or MODE == 21             # probe: per-stage SM cycle tallies (see the end of the kernel)
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
     comptime CH = DC // 16                            # 16-byte V chunks per token row
@@ -792,7 +808,12 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     comptime if MODE == 11:
         if lp + NW < rng[1]:
             touch_b = _touch_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=lp + NW]), h, block_stride, head_stride), lane)
+    var tacc = SIMD[DType.uint64, 8](0)
+    var t0 = UInt64(0)
     while lp < rng[1]:
+        comptime if CL:
+            t0 = _clk()
+            tacc[7] += 1
         var nxt = lp + NW
         var rec = _rec(cache, _blk[MODE](bt, lp, first), h, block_stride, head_stride)
         var krec = rec                                  # scales' records (differ only in MODE 3 / 4 / 8 / 9)
@@ -833,6 +854,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
         else:
             _load_page_tc[D, BITS](rec, lane, kw, vw)
 
+        _tick[CL, 0](tacc, t0)                          # loads issued (codes of the next page)
         comptime if STG:                         # next page's scales in flight; this page's have landed
             _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(nxt, rng[1] - 1)]), h, block_stride, head_stride),
                                    ssl.unsafe_offset(w_id * 2 * SB + ((kpg + 1) % 2) * SB), lane, nxt < rng[1])
@@ -845,6 +867,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
             vbp = sb.unsafe_offset(4 * D + 2 * P).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
             kpg += 1
 
+        _tick[CL, 1](tacc, t0)                          # scale block landed (cp.async wait)
         comptime if MODE == 1:                          # the same global loads as steps 1 and 4, no math
             var x = UInt32(0)
             comptime for i in range(NKW):
@@ -890,6 +913,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 kbs4 = q4.fma(kb4, kbs4)
         var kbs = _quad_sum(kbs4.reduce_add())
 
+        _tick[CL, 2](tacc, t0)                          # step 1 done
         # 2. stage the V chunks this lane loaded (_load_page_tc) as exact fp16 codes: slab j, row j*RPI + vrow,
         #    words vch*4 .. vch*4+3 of that row
         comptime for j in range(DC // 16):
@@ -905,6 +929,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                     vst.unsafe_store[alignment=16](row + D // 2 + col,
                         _dq4[HALF, 4, MODE](w0).join(_dq4[HALF, 4, MODE](w1)))
 
+        _tick[CL, 3](tacc, t0)                          # step 2 done
         # 3. QK^T: 4 token tiles x KT k-tiles
         comptime for nt in range(4):
             var acc = SIMD[DType.float32, 4](0)
@@ -923,6 +948,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
             sacc[unsafe_offset=nt * 2 + 0] = acc[0] + kbs if hv else Float32(0)
             sacc[unsafe_offset=nt * 2 + 1] = acc[1] + kbs if hv else Float32(0)
 
+        _tick[CL, 4](tacc, t0)                          # step 3 done
         # 4. page-granular online softmax, head g, tokens nt*8 + tid*2 + e
         comptime if MODE == 19:                         # probe, timing only: scores straight into P, no softmax
             comptime for i in range(8):
@@ -952,6 +978,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 _rescale_ot[MT](o, ca, cb)
         syncwarp()
 
+        _tick[CL, 5](tacc, t0)                          # step 4 done
         # 5. PV: O^T[dims x heads] += V^T . P^T
         var r8 = lane % 8
         var q8 = lane // 8
@@ -964,6 +991,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 _mma_or_not[MODE](c4, a8, b4, c4)
                 o.unsafe_store(mt * 4, c4)
         syncwarp()
+        _tick[CL, 6](tacc, t0)                          # step 5 done
         lp = nxt
 
     # tail page (exact K, V rows from its record): last split, warp that would take the next page
@@ -1030,6 +1058,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
         c_l[unsafe_offset=w_id * G + g] = l
     barrier()
     _merge_store[D, G, NW, IN](c_acc, c_m, c_l, o_ptr, part_ml, part_o, qbase, ((s * H + h) * NS + z) * G, NS)
+    comptime if CL:                                     # split-K 1 only (part_ml is free then): 8 u64 per warp
+        if lane == 0:
+            part_ml.unsafe_bitcast[UInt64]().unsafe_store((((s * H + h) * NS + z) * NW + w_id) * 8, tacc)
 
 
 # ------------------------------------------------------------------ CUDA-core decode

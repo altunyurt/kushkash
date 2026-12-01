@@ -129,3 +129,13 @@ def test_stage_verdict_bar():
     assert "PASS" in dp.stage_verdict(230.0, "no-mma", 150.0)
     assert "below the bar" in dp.stage_verdict(230.0, "no-softmax", 210.0)
     assert dp.MODES["no-mma"] == 18 and dp.MODES["no-softmax"] == 19
+
+
+def test_tally_summary_and_lines():
+    rows = [[10, 20, 30, 40, 50, 60, 70, 2], [10, 20, 30, 40, 50, 60, 70, 2]]
+    s = dp.tally_summary(rows)
+    assert s["pages"] == 4 and abs(sum(s["share"]) - 1) < 1e-9 and s["per_page"][6] == 35.0
+    assert s["loop_per_page"] == 140.0 and s["busiest_warp"] == 280
+    lines = dp.tally_lines("tally", s, 1410.0)
+    assert "| 5 PV mma | 35 | 25.0% |" in lines and "busiest warp 0.2 us" in lines[0]
+    assert dp.MODES["tally"] == 21 and dp.MODES["tally-math"] == 20
