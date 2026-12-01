@@ -408,6 +408,23 @@ def _w_to_h4[HALF: Int](w: UInt32) -> SIMD[DType.float16, 4]:
 
 
 @always_inline
+def _mma_or_not[MODE: Int](mut d: SIMD[DType.float32, 4], a: SIMD[DType.float16, 8], b: SIMD[DType.float16, 4],
+                           c: SIMD[DType.float32, 4]):
+    """mma(d, a, b, c); decode_probe MODE 18 (timing only, wrong output) replaces it with three XORs and one fp32 add
+    that keep a and b alive, so everything feeding the MMA is still computed."""
+    comptime if MODE == 18:
+        var aw = bitcast[DType.uint32, 4](a)
+        var bw = bitcast[DType.uint32, 2](b)
+        # three 3-input XORs (lop3 0x96) use every input register, so nothing feeding the MMA is dropped
+        var x1 = inlined_assembly["lop3.b32 $0, $1, $2, $3, 0x96;", UInt32, constraints="=r,r,r,r"](aw[0], aw[1], aw[2])
+        var x2 = inlined_assembly["lop3.b32 $0, $1, $2, $3, 0x96;", UInt32, constraints="=r,r,r,r"](aw[3], bw[0], bw[1])
+        var x = x1 ^ x2
+        d = c + SIMD[DType.float32, 4](bitcast[DType.float32, 1](x)[0])
+    else:
+        mma(d, a, b, c)
+
+
+@always_inline
 def _dq4[HALF: Int, SHIFT: Int, MODE: Int](w: UInt32) -> SIMD[DType.float16, 4]:
     """int4 codes of a word's nibbles at SHIFT -> fp16 (_w_to_h4 of _nib). decode_probe timing variants (wrong
     output): MODE 16 skips the subtract (prmt only), MODE 17 skips the whole conversion (the word's bits as fp16)."""
@@ -651,11 +668,12 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 rejected (was 0
     under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
     scale staging (the kernel before it); 16 / 17 (int4, timing only) = 0 without the code offset subtract / without
-    any int4 -> fp16 conversion. 1-11, 13, 14 vary that older kernel.
+    any int4 -> fp16 conversion; 18 / 19 (timing only) = 0 with each MMA replaced by an integer op + fp32 add / without
+    the softmax (scores straight into P). 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
-    comptime assert 0 <= MODE <= 17 and MODE != 12, "decode_probe MODE: 0-11 or 13-17 (12 retired: it equalled MODE 0)"
+    comptime assert 0 <= MODE <= 19 and MODE != 12, "decode_probe MODE: 0-11 or 13-19 (12 retired: it equalled MODE 0)"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4
@@ -670,7 +688,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and (MODE == 0 or MODE == 16 or MODE == 17)
+    comptime STG = PREFETCH and (MODE == 0 or MODE >= 16)
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
     comptime CH = DC // 16                            # 16-byte V chunks per token row
@@ -901,33 +919,37 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                         bfr = _dq4[HALF, 0, MODE](wv)
                     else:
                         bfr = _dq4[HALF, 4, MODE](wv)
-                mma(acc, afr.unsafe_load[width=8](kt * 8), bfr, acc)
+                _mma_or_not[MODE](acc, afr.unsafe_load[width=8](kt * 8), bfr, acc)
             sacc[unsafe_offset=nt * 2 + 0] = acc[0] + kbs if hv else Float32(0)
             sacc[unsafe_offset=nt * 2 + 1] = acc[1] + kbs if hv else Float32(0)
 
         # 4. page-granular online softmax, head g, tokens nt*8 + tid*2 + e
-        var rmax = Float32.MIN
-        comptime for i in range(8):
-            rmax = max(rmax, sacc[unsafe_offset=i])
-        var mn = max(m, _quad_max(rmax))
-        var corr = exp(m - mn)
-        var rsum = Float32(0)
-        var rvb = Float32(0)
-        comptime for nt in range(4):
-            var vs2 = vsp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2).cast[DType.float32]()
-            var vb2 = vbp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2).cast[DType.float32]()
-            comptime for e in range(2):
-                var ev = exp(sacc[unsafe_offset=nt * 2 + e] - mn)
-                rsum += ev
-                rvb += ev * vb2[e]
-                pfr[unsafe_offset=nt * 2 + e] = (ev * vs2[e]).cast[DType.float16]() if hv else Float16(0)
-        l = l * corr + _quad_sum(rsum)
-        vbacc = vbacc * corr + _quad_sum(rvb)
-        m = mn
-        var ca = warp.shuffle_idx(corr, UInt32(tid * 8))
-        var cb = warp.shuffle_idx(corr, UInt32(tid * 8 + 4))
-        if ca != 1 or cb != 1:                  # no running max moved (most pages of a long context): exact skip
-            _rescale_ot[MT](o, ca, cb)
+        comptime if MODE == 19:                         # probe, timing only: scores straight into P, no softmax
+            comptime for i in range(8):
+                pfr[unsafe_offset=i] = sacc[unsafe_offset=i].cast[DType.float16]()
+        else:
+            var rmax = Float32.MIN
+            comptime for i in range(8):
+                rmax = max(rmax, sacc[unsafe_offset=i])
+            var mn = max(m, _quad_max(rmax))
+            var corr = exp(m - mn)
+            var rsum = Float32(0)
+            var rvb = Float32(0)
+            comptime for nt in range(4):
+                var vs2 = vsp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2).cast[DType.float32]()
+                var vb2 = vbp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2).cast[DType.float32]()
+                comptime for e in range(2):
+                    var ev = exp(sacc[unsafe_offset=nt * 2 + e] - mn)
+                    rsum += ev
+                    rvb += ev * vb2[e]
+                    pfr[unsafe_offset=nt * 2 + e] = (ev * vs2[e]).cast[DType.float16]() if hv else Float16(0)
+            l = l * corr + _quad_sum(rsum)
+            vbacc = vbacc * corr + _quad_sum(rvb)
+            m = mn
+            var ca = warp.shuffle_idx(corr, UInt32(tid * 8))
+            var cb = warp.shuffle_idx(corr, UInt32(tid * 8 + 4))
+            if ca != 1 or cb != 1:                  # no running max moved (most pages of a long context): exact skip
+                _rescale_ot[MT](o, ca, cb)
         syncwarp()
 
         # 5. PV: O^T[dims x heads] += V^T . P^T
@@ -939,7 +961,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
             comptime for mt in range(MT):
                 var a8 = ld_matrix[8, transpose=True](vst.unsafe_offset(tok * VS + mt * 16 + (8 if q8 % 2 == 1 else 0)))
                 var c4 = o.unsafe_load[width=4](mt * 4)
-                mma(c4, a8, b4, c4)
+                _mma_or_not[MODE](c4, a8, b4, c4)
                 o.unsafe_store(mt * 4, c4)
         syncwarp()
         lp = nxt

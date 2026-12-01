@@ -22,6 +22,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     old        MODE 15: the kernel before the scale staging (main up to 0.6.2)
     no-sub     MODE 16: full without the int4 code offset subtract (timing only, wrong output)
     no-dq      MODE 17: full without any int4 -> fp16 conversion (timing only, wrong output)
+    no-mma     MODE 18: full with each mma.sync replaced by an integer op + fp32 add (timing only, wrong output)
+    no-softmax MODE 19: full with the scores cast straight into P, no softmax (timing only, wrong output)
 
 Since the scale staging became the default, `full` is the staged kernel; scales@L1 ... cg+pf vary the old kernel and
 are compared with `old`. Default run: full, old, loads, math (+ copy, loads@natural); --variants all runs everything.
@@ -71,12 +73,15 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "staged": 0.90,        # (production, 2026-11-30) A100: full <= 90% of old at 128 x 4096 and 16 x 16384
                 "no-regress": 1.03,    # any GPU: full <= 103% of old
                 "regcap": 0.90,        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
-                "dequant": 0.80}       # (2026-12-01, after regcap: B200 not latency-bound) no-dq <= 80% of full ->
+                "dequant": 0.80,
+                "stage-cost": 0.85}    # (2026-12-01, after q-pad on the B200) no-mma / no-softmax <= 85% of full ->
+                                       # that stage is the B200's math limit       # (2026-12-01, after regcap: B200 not latency-bound) no-dq <= 80% of full ->
                                        # the int4 -> fp16 conversion is worth rewriting        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
 
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
          "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "cg+touch": 13, "cg+pf": 14,
-         "old": 15, "no-sub": 16, "no-dq": 17}
+         "old": 15, "no-sub": 16, "no-dq": 17, "no-mma": 18,
+         "no-softmax": 19}
 SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2", "cg+touch", "cg+pf", "old")   # = full's values
 DEFAULT = ("full", "old", "loads", "math")
 
@@ -214,6 +219,12 @@ def dequant_verdict(full: float, no_sub: float | None, no_dq: float) -> list[str
     if no_sub is not None:
         out.append(f"of which the offset subtract: no-sub {no_sub:.1f} us ({no_sub / full - 1:+.1%})")
     return out
+
+
+def stage_verdict(full: float, name: str, t: float) -> str:
+    bar = VERDICT_BARS["stage-cost"]
+    return (f"{name}: {t:.1f} vs full {full:.1f} us ({t / full - 1:+.1%}): "
+            + ("PASS: this stage is the limit" if t <= bar * full else f"below the bar (<= {bar:.0%} of full)"))
 
 
 def build(cfg, mode: int, maxnreg: int | None = None) -> tuple[str, str, tuple[str, ...]]:
@@ -444,6 +455,7 @@ def report(r: dict) -> list[str]:
               else ()),
             *(("- " + s for s in dequant_verdict(rows["full"]["us"], rows.get("no-sub", {}).get("us"),
                                                   rows["no-dq"]["us"])) if has("no-dq") else ()),
+            *("- " + stage_verdict(rows["full"]["us"], n, rows[n]["us"]) for n in ("no-mma", "no-softmax") if n in rows),
             *("- " + regcap_verdict(rows["full"]["us"], v["us"], split_variant(n)[1], v["blocks/SM"],
                                     rows["full"]["blocks/SM"])
               for n, v in rows.items() if n.startswith("full@r")),

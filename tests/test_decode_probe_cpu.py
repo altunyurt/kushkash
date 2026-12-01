@@ -123,3 +123,9 @@ def test_dequant_verdict_bar():
     assert "PASS" in v[0] and "offset subtract" in v[1]
     assert "below the bar" in dp.dequant_verdict(230.0, None, 200.0)[0]
     assert dp.MODES["no-sub"] == 16 and dp.MODES["no-dq"] == 17
+
+
+def test_stage_verdict_bar():
+    assert "PASS" in dp.stage_verdict(230.0, "no-mma", 150.0)
+    assert "below the bar" in dp.stage_verdict(230.0, "no-softmax", 210.0)
+    assert dp.MODES["no-mma"] == 18 and dp.MODES["no-softmax"] == 19
