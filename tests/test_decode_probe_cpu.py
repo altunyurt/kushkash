@@ -139,3 +139,7 @@ def test_tally_summary_and_lines():
     lines = dp.tally_lines("tally", s, 1410.0)
     assert "| 5 PV mma | 35 | 25.0% |" in lines and "busiest warp 0.2 us" in lines[0]
     assert dp.MODES["tally"] == 21 and dp.MODES["tally-math"] == 20
+
+
+def test_n_warps_takes_the_launch_block_int():
+    assert dp.n_warps((128, 8, 1), 128) == 4096       # run_shape's block is 32 * warps (an int)

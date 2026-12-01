@@ -232,6 +232,11 @@ def stage_verdict(full: float, name: str, t: float) -> str:
             + ("PASS: this stage is the limit" if t <= bar * full else f"below the bar (<= {bar:.0%} of full)"))
 
 
+def n_warps(grid: tuple[int, int, int], block: int) -> int:
+    """Warps in a launch: block is the thread count (an int, as Probe.__call__ and blocks_per_sm take it)."""
+    return grid[0] * grid[1] * grid[2] * (block // 32)
+
+
 def tally_summary(t) -> dict:
     """t: (warps, 8) uint64 rows [7 stage cycle sums..., pages]. Shares of all loop cycles, cycles per page."""
     t = [list(map(int, r)) for r in t]
@@ -460,7 +465,7 @@ def run_shape(S: int, N: int, a) -> dict:
             mhz = float(torch.cuda.clock_rate())
         except Exception:
             pass
-        nwarps = grid[0] * grid[1] * grid[2] * (block[0] // 32)
+        nwarps = n_warps(grid, block)
         tallies[name] = tally_summary(work.view(torch.int64)[: nwarps * 8].view(nwarps, 8).cpu().tolist())
     del x, y, c, q, out, work, ref, graphs
     torch.cuda.empty_cache()
