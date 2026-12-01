@@ -102,3 +102,17 @@ def test_fix_verdict_bars():
     v = dp.fix_verdict(505.0, 470.0, 490.0)
     assert "PASS" in v[0] and "below the bar" in v[1]
     assert "stage" not in dp.MODES and 12 not in dp.MODES.values()   # MODE 12 was MODE 0 under another name
+
+
+def test_regcap_variants_and_ptx():
+    a = dp.parse_args(["--regcap", "168,128"])
+    assert a.variants[-4:] == ("full@r168", "math@r168", "full@r128", "math@r128")
+    assert dp.split_variant("math@r168") == ("math", 168) and dp.split_variant("full") == ("full", None)
+    ptx = ".version 8.8\n.visible .entry kern(\n\t.param .u64 p0\n)\n{\n\tret;\n}\n"
+    out = dp.cap_registers(ptx, 168)
+    assert out.index(".maxnreg 168") > out.index(")") and out.index(".maxnreg 168") < out.index("{")
+
+
+def test_regcap_verdict_bar():
+    assert "PASS" in dp.regcap_verdict(230.0, 200.0, 168, 3, 2)
+    assert "no:" in dp.regcap_verdict(230.0, 215.0, 168, 3, 2)

@@ -29,6 +29,10 @@ are compared with `old`. Default run: full, old, loads, math (+ copy, loads@natu
 runs at its natural occupancy (fewer registers -> more warps). The verdict applies bars fixed in this file
 (VERDICT_BARS) before any run.
 
+--regcap 168,128 adds full@rN and math@rN: the same kernels with the PTX capped at N registers (.maxnreg), timed at
+their own (higher) occupancy. full@r168 well under full -> the math waits on latency and more warps per SM hide it;
+about equal -> the SM is issuing as fast as it can and only fewer instructions help.
+
 Nsight Compute, one variant at a time (only the timed graph replays are profiled):
 
     ncu --profile-from-start off --kernel-name regex:kush_decode --launch-count 1 --set full \\
@@ -37,6 +41,7 @@ Nsight Compute, one variant at a time (only the timed graph replays are profiled
 import argparse
 import ctypes
 import os
+import re
 import statistics
 import sys
 import time
@@ -62,7 +67,8 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "distance": 0.98,      # touch2 <= 98% of touch1 -> loading two pages ahead matters
                 "cg": 0.95,            # cg+touch / cg+pf <= 95% of full -> the code stream evicts the scales
                 "staged": 0.90,        # (production, 2026-11-30) A100: full <= 90% of old at 128 x 4096 and 16 x 16384
-                "no-regress": 1.03}    # any GPU: full <= 103% of old
+                "no-regress": 1.03,    # any GPU: full <= 103% of old
+                "regcap": 0.90}        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
 
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
          "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "cg+touch": 13, "cg+pf": 14,
@@ -175,8 +181,30 @@ def smallest(ok, lo: int, hi: int, step: int = 256) -> int | None:
     return lo * step
 
 
-def build(cfg, mode: int) -> tuple[str, str, tuple[str, ...]]:
-    """PTX of kush_decode_tc[..., mode] for cfg (cached like the package kernels)."""
+def split_variant(name: str) -> tuple[str, int | None]:
+    """'full@r168' -> ('full', 168); 'full' -> ('full', None)."""
+    base, _, cap = name.partition("@r")
+    return base, (int(cap) if cap else None)
+
+
+def cap_registers(text: str, n: int) -> str:
+    """PTX with `.maxnreg n` on the entry: ptxas (the driver's JIT) allocates at most n registers, spilling the rest."""
+    m = re.search(r"\.visible\s+\.entry\s+(\S+)\(([^)]*)\)", text, re.S)   # = _build._ENTRY (no torch import)
+    if m is None:
+        raise SystemExit("decode_probe: no .entry in the PTX")
+    return text[:m.end()] + f"\n.maxnreg {n}" + text[m.end():]
+
+
+def regcap_verdict(full: float, capped: float, cap: int, blocks: int, full_blocks: int) -> str:
+    bar = VERDICT_BARS["regcap"]
+    tag = ("PASS: occupancy is the lever (latency-bound math)" if capped <= bar * full
+           else "no: issue-bound or spills cost what occupancy gains")
+    return (f"full@r{cap}: {capped:.1f} vs {full:.1f} us ({capped / full - 1:+.1%}) at {blocks} vs {full_blocks} "
+            f"blocks/SM: {tag}")
+
+
+def build(cfg, mode: int, maxnreg: int | None = None) -> tuple[str, str, tuple[str, ...]]:
+    """PTX of kush_decode_tc[..., mode] for cfg (cached like the package kernels); maxnreg caps its registers."""
     from kushkash import _build as B
     inst = cfg.kernels()["decode"]
     if not inst.startswith("kush_decode_tc["):
@@ -199,6 +227,11 @@ def build(cfg, mode: int) -> tuple[str, str, tuple[str, ...]]:
         (tmp / "decode.ptx").write_text(text)
         (tmp / "decode.ptx").replace(path)
     text = path.read_text()
+    if maxnreg:
+        capped = out / f"decode_r{maxnreg}.ptx"
+        if not capped.exists():
+            capped.write_text(cap_registers(text, maxnreg))
+        path, text = capped, capped.read_text()
     m = B._ENTRY.search(text)
     src = (B.MOJO_DIR / "gpu.mojo").read_text()
     return str(path), m.group(1), B.param_types("kush_decode_tc", B._PARAM.findall(m.group(2)),
@@ -292,8 +325,9 @@ def run_shape(S: int, N: int, a) -> dict:
     nbytes = c.memory().quantized_bytes
 
     ks = {}
-    for name, m in ((n, m) for n, m in MODES.items() if n in a.variants):   # checked eager launch: a fault names it
-        k = ks[name] = probe_kernel(dev, build(cfg, m))
+    for name in a.variants:                             # checked eager launch: a fault names it
+        base, cap = split_variant(name)
+        k = ks[name] = probe_kernel(dev, build(cfg, MODES[base], cap))
         out.zero_()
         work.zero_()
         k(grid, block, *args)
@@ -301,7 +335,8 @@ def run_shape(S: int, N: int, a) -> dict:
             torch.cuda.synchronize()
         except Exception as e:
             raise SystemExit(f"decode_probe: variant {name!r} (MODE {m}) faulted on its first launch: {e}")
-        if name in SAME_OUTPUT:
+        same = base in SAME_OUTPUT or (cap and base == "full")    # register caps change no arithmetic
+        if same:
             got = (out.clone(), work.clone())
         if name == "full":
             bad = [f"{n} (max |diff| {(x.float() - r.float()).abs().max().item():.3g})"
@@ -309,7 +344,7 @@ def run_shape(S: int, N: int, a) -> dict:
             if bad:
                 raise SystemExit(f"decode_probe: the probe's MODE 0 kernel does not reproduce the real kernel: "
                                  f"{', '.join(bad)} differ (split-K {grid[2]})")
-        if name in SAME_OUTPUT and not (torch.equal(got[0], full_out[0])
+        if same and not (torch.equal(got[0], full_out[0])
                                                          and torch.equal(got[1], full_out[1])):
             raise SystemExit(f"decode_probe: variant {name!r} gives different output from full")
         if name == "full":
@@ -320,7 +355,7 @@ def run_shape(S: int, N: int, a) -> dict:
     plan = []
     for name, k in ks.items():
         smem = 0
-        if k.blocks_per_sm(block, 0) != target:
+        if split_variant(name)[1] is None and k.blocks_per_sm(block, 0) != target:   # capped: own occupancy
             room = optin - k.attr(_FUNC_SHARED)
             k.allow_smem(room)
             smem = smallest(lambda d: k.blocks_per_sm(block, d) <= target, 0, room)
@@ -394,6 +429,9 @@ def report(r: dict) -> list[str]:
               if has("cg+touch", "cg+pf") else ()),
             *(("- " + s for s in q_verdict(base, rows["q-pad"]["us"], rows["q-reg"]["us"])) if has("q-pad", "q-reg")
               else ()),
+            *("- " + regcap_verdict(rows["full"]["us"], v["us"], split_variant(n)[1], v["blocks/SM"],
+                                    rows["full"]["blocks/SM"])
+              for n, v in rows.items() if n.startswith("full@r")),
             *per_round, ""]
     return out
 
@@ -423,6 +461,8 @@ def parse_args(argv=None):
     ap.add_argument("--warmup", type=float, default=5.0, help="seconds of replaying every variant before timing")
     ap.add_argument("--variants", default="default",
                     help="comma-separated variants, 'default' (" + ", ".join(DEFAULT) + ") or 'all'")
+    ap.add_argument("--regcap", default="", metavar="N,N",
+                    help="add full@rN and math@rN: PTX capped at N registers, timed at their own occupancy")
     ap.add_argument("--profile", choices=[*MODES, "loads@natural"],
                     help="cudaProfilerStart / Stop around this variant's timed replays only (for ncu)")
     ap.add_argument("--out", help="also write the report (markdown) here")
@@ -435,9 +475,16 @@ def parse_args(argv=None):
         a.variants = DEFAULT
     else:
         a.variants = tuple(v.strip() for v in a.variants.split(","))
-        bad = [v for v in a.variants if v not in MODES]
+        bad = [v for v in a.variants if split_variant(v)[0] not in MODES]
         if bad:
             ap.error(f"unknown variants {bad}; known: {', '.join(MODES)}")
+    try:
+        caps = [int(x) for x in a.regcap.split(",") if x.strip()]
+    except ValueError:
+        ap.error(f"--regcap takes register counts, e.g. 168,128; got {a.regcap!r}")
+    if any(not 32 <= c <= 255 for c in caps):
+        ap.error("--regcap values must be 32..255")
+    a.variants = tuple(dict.fromkeys((*a.variants, *(f"{b}@r{c}" for c in caps for b in ("full", "math")))))
     missing = [v for v in need if v not in a.variants]
     if missing:
         ap.error(f"the report needs {', '.join(missing)}")
