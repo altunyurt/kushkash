@@ -116,3 +116,10 @@ def test_regcap_variants_and_ptx():
 def test_regcap_verdict_bar():
     assert "PASS" in dp.regcap_verdict(230.0, 200.0, 168, 3, 2)
     assert "no:" in dp.regcap_verdict(230.0, 215.0, 168, 3, 2)
+
+
+def test_dequant_verdict_bar():
+    v = dp.dequant_verdict(230.0, 215.0, 170.0)
+    assert "PASS" in v[0] and "offset subtract" in v[1]
+    assert "below the bar" in dp.dequant_verdict(230.0, None, 200.0)[0]
+    assert dp.MODES["no-sub"] == 16 and dp.MODES["no-dq"] == 17

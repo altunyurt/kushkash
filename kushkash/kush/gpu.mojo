@@ -408,6 +408,21 @@ def _w_to_h4[HALF: Int](w: UInt32) -> SIMD[DType.float16, 4]:
 
 
 @always_inline
+def _dq4[HALF: Int, SHIFT: Int, MODE: Int](w: UInt32) -> SIMD[DType.float16, 4]:
+    """int4 codes of a word's nibbles at SHIFT -> fp16 (_w_to_h4 of _nib). decode_probe timing variants (wrong
+    output): MODE 16 skips the subtract (prmt only), MODE 17 skips the whole conversion (the word's bits as fp16)."""
+    comptime if MODE == 17:
+        var h = bitcast[DType.float16, 2](w)
+        return h.join(h)
+    var x = _nib[SHIFT](w)
+    comptime if MODE == 16:
+        var lo = inlined_assembly["prmt.b32 $0, $1, $2, $3;", UInt32, constraints="=r,r,r,r"](x, H64, UInt32(0x4140))
+        var hi = inlined_assembly["prmt.b32 $0, $1, $2, $3;", UInt32, constraints="=r,r,r,r"](x, H64, UInt32(0x4342))
+        return bitcast[DType.float16, 2](lo).join(bitcast[DType.float16, 2](hi))
+    return _w_to_h4[HALF](x)
+
+
+@always_inline
 def _nib[SHIFT: Int](w: UInt32) -> UInt32:
     """Nibbles at bit SHIFT of each byte, two's complement -> unsigned (c + 8): ((w >> SHIFT) & 0x0F0F0F0F) ^
     0x08080808 as one LOP3 (lut 0x6A = (a & b) ^ c); written out, the compiler emits an AND and an XOR."""
@@ -635,11 +650,12 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
     page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 rejected (was 0
     under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
-    scale staging (the kernel before it). 1-11, 13, 14 vary that older kernel.
+    scale staging (the kernel before it); 16 / 17 (int4, timing only) = 0 without the code offset subtract / without
+    any int4 -> fp16 conversion. 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
-    comptime assert 0 <= MODE <= 15 and MODE != 12, "decode_probe MODE: 0-11 or 13-15 (12 retired: it equalled MODE 0)"
+    comptime assert 0 <= MODE <= 17 and MODE != 12, "decode_probe MODE: 0-11 or 13-17 (12 retired: it equalled MODE 0)"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4
@@ -654,7 +670,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and MODE == 0
+    comptime STG = PREFETCH and (MODE == 0 or MODE == 16 or MODE == 17)
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
     comptime CH = DC // 16                            # 16-byte V chunks per token row
@@ -867,9 +883,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                 comptime if BITS == 8:
                     vst.unsafe_store[alignment=16](row + col, _w_to_h4[HALF](w0 ^ XOR8).join(_w_to_h4[HALF](w1 ^ XOR8)))
                 else:
-                    vst.unsafe_store[alignment=16](row + col, _w_to_h4[HALF](_nib[0](w0)).join(_w_to_h4[HALF](_nib[0](w1))))
+                    vst.unsafe_store[alignment=16](row + col, _dq4[HALF, 0, MODE](w0).join(_dq4[HALF, 0, MODE](w1)))
                     vst.unsafe_store[alignment=16](row + D // 2 + col,
-                        _w_to_h4[HALF](_nib[4](w0)).join(_w_to_h4[HALF](_nib[4](w1))))
+                        _dq4[HALF, 4, MODE](w0).join(_dq4[HALF, 4, MODE](w1)))
 
         # 3. QK^T: 4 token tiles x KT k-tiles
         comptime for nt in range(4):
@@ -882,9 +898,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                     comptime kk = kt if kt < HT else kt - HT
                     var wv = kw[unsafe_offset=(nt * NC + kk // 4) * 4 + kk % 4]
                     comptime if kt < HT:
-                        bfr = _w_to_h4[HALF](_nib[0](wv))
+                        bfr = _dq4[HALF, 0, MODE](wv)
                     else:
-                        bfr = _w_to_h4[HALF](_nib[4](wv))
+                        bfr = _dq4[HALF, 4, MODE](wv)
                 mma(acc, afr.unsafe_load[width=8](kt * 8), bfr, acc)
             sacc[unsafe_offset=nt * 2 + 0] = acc[0] + kbs if hv else Float32(0)
             sacc[unsafe_offset=nt * 2 + 1] = acc[1] + kbs if hv else Float32(0)
