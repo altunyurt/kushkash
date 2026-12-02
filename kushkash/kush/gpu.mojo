@@ -875,10 +875,11 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                     else:
                         qh4 = qhp.unsafe_load[width=4, alignment=8](gq * RSH + dd) if hv else SIMD[DType.float16, 4](0)
                 else:
-                    comptime if D <= 128:
+                    comptime if D <= 128 and _is_sm_100x_or_newer():
                         # padding lanes (g >= G) read head G - 1: their scores and P are zeroed below (hv), and no
-                        # select here keeps the loads unpredicated (sm_100: -60 MOV / CS2R per page). D 256: the
-                        # extra live registers spill more (sm_89), so it keeps the select
+                        # select here keeps the loads unpredicated (sm_100: -60 MOV / CS2R per page). sm_80: the
+                        # padding lanes' extra shared-memory loads cost more than the instructions saved (A100 math
+                        # +4.9%, 12-02); D 256: more spill (sm_89)
                         q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j)
                         qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j)
                     else:
