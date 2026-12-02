@@ -118,19 +118,6 @@ def test_regcap_verdict_bar():
     assert "no:" in dp.regcap_verdict(230.0, 215.0, 168, 3, 2)
 
 
-def test_dequant_verdict_bar():
-    v = dp.dequant_verdict(230.0, 215.0, 170.0)
-    assert "PASS" in v[0] and "offset subtract" in v[1]
-    assert "below the bar" in dp.dequant_verdict(230.0, None, 200.0)[0]
-    assert dp.MODES["no-sub"] == 16 and dp.MODES["no-dq"] == 17
-
-
-def test_stage_verdict_bar():
-    assert "PASS" in dp.stage_verdict(230.0, "no-mma", 150.0)
-    assert "below the bar" in dp.stage_verdict(230.0, "no-softmax", 210.0)
-    assert dp.MODES["no-mma"] == 18 and dp.MODES["no-softmax"] == 19
-
-
 def test_tally_summary_and_lines():
     rows = [[10, 20, 30, 40, 50, 60, 70, 2], [10, 20, 30, 40, 50, 60, 70, 2]]
     s = dp.tally_summary(rows)
@@ -145,8 +132,7 @@ def test_n_warps_takes_the_launch_block_int():
     assert dp.n_warps((128, 8, 1), 128) == 4096       # run_shape's block is 32 * warps (an int)
 
 
-def test_qk2_verdict_bar():
-    one = dp.tally_summary([[0, 0, 0, 0, 900, 0, 0, 1]])
-    assert "PASS" in dp.qk2_verdict(one, dp.tally_summary([[0, 0, 0, 0, 600, 0, 0, 1]]), ("tally", "tally-qk2"))
-    assert "below the bar" in dp.qk2_verdict(one, dp.tally_summary([[0, 0, 0, 0, 800, 0, 0, 1]]), ("a", "b"))
-    assert dp.MODES["tally-qk2"] == 23 and "tally-math-qk2" in dp.TALLY
+def test_retired_probe_modes_are_gone():
+    gone = ("no-sub", "no-dq", "no-mma", "no-softmax", "tally-math-qk2", "tally-qk2")
+    assert not set(gone) & set(dp.MODES) and not {16, 17, 18, 19, 22, 23} & set(dp.MODES.values())
+    assert dp.TALLY == ("tally", "tally-math")

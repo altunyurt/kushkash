@@ -427,7 +427,8 @@ def test_compare_drops_windows_the_base_cannot_score():
     nk2 = nb.copy()
     nb2 = nb.copy(); nb2[3, 5] = 1.0
     nk2[3, 5] = 1.0; nk2[6, 0] = np.inf                       # only the format: kept, result not finite
-    c2 = q.compare({"nll": nb2, "top1": top}, {"nll": nk2, "top1": top}, B=200)
+    with np.errstate(invalid="ignore"):                       # inf in the bootstrap: nan percentiles, expected
+        c2 = q.compare({"nll": nb2, "top1": top}, {"nll": nk2, "top1": top}, B=200)
     assert c2["dropped"] == 0 and not np.isfinite(c2["dppl"])
 
 

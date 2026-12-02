@@ -20,14 +20,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     cg+touch   MODE 13: code loads past L1 (ld.global.cg) + touch1
     cg+pf      MODE 14: code loads past L1 + full+pf
     old        MODE 15: the kernel before the scale staging (main up to 0.6.2)
-    no-sub     MODE 16: full without the int4 code offset subtract (timing only, wrong output)
-    no-dq      MODE 17: full without any int4 -> fp16 conversion (timing only, wrong output)
-    no-mma     MODE 18: full with each mma.sync replaced by an integer op + fp32 add (timing only, wrong output)
-    no-softmax MODE 19: full with the scores cast straight into P, no softmax (timing only, wrong output)
     tally      MODE 21: full + SM cycles per page-loop stage (clock64), per warp; split-K 1 shapes only
     tally-math MODE 20: math (pages pinned to L1) + the same cycle tallies: where the math floor goes
-    tally-math-qk2 / tally-qk2  MODE 22 / 23: tally-math / tally with two partial QK accumulators per token tile
-               (dependent MMA chains 8 -> 4); compare their "3 QK mma" rows with tally-math / tally
 
 Since the scale staging became the default, `full` is the staged kernel; scales@L1 ... cg+pf vary the old kernel and
 are compared with `old`. Default run: full, old, loads, math (+ copy, loads@natural); --variants all runs everything.
@@ -76,21 +70,14 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "cg": 0.95,            # cg+touch / cg+pf <= 95% of full -> the code stream evicts the scales
                 "staged": 0.90,        # (production, 2026-11-30) A100: full <= 90% of old at 128 x 4096 and 16 x 16384
                 "no-regress": 1.03,    # any GPU: full <= 103% of old
-                "regcap": 0.90,        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
-                "dequant": 0.80,
-                "stage-cost": 0.85,
-                "qk2": 0.75}           # (2026-12-02, A100 tally: QK 28% of the math floor) QK row with two
-                                       # accumulators <= 75% of one -> MMA-result latency is the limit    # (2026-12-01, after q-pad on the B200) no-mma / no-softmax <= 85% of full ->
-                                       # that stage is the B200's math limit       # (2026-12-01, after regcap: B200 not latency-bound) no-dq <= 80% of full ->
-                                       # the int4 -> fp16 conversion is worth rewriting        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
+                "regcap": 0.90}        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
+# Retired 2026-12-02 (bars and results in the project's results docs): no-sub / no-dq (MODE 16 / 17, dequant <= 80%),
+# no-mma / no-softmax (18 / 19, stage <= 85%), tally-math-qk2 / tally-qk2 (22 / 23, QK row <= 75%). None met its bar.
 
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
          "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "cg+touch": 13, "cg+pf": 14,
-         "old": 15, "no-sub": 16, "no-dq": 17, "no-mma": 18,
-         "no-softmax": 19, "tally-math": 20, "tally": 21,
-         "tally-math-qk2": 22, "tally-qk2": 23}
-TALLY = ("tally", "tally-math", "tally-math-qk2", "tally-qk2")
-QK2_PAIRS = (("tally-math", "tally-math-qk2"), ("tally", "tally-qk2"))
+         "old": 15, "tally-math": 20, "tally": 21}
+TALLY = ("tally", "tally-math")
 STAGES = ("next codes issued", "scale block wait", "1 A frags + K bias", "2 stage V", "3 QK mma", "4 softmax",
           "5 PV mma")
 SAME_OUTPUT = ("full+pf", "q-pad", "q-reg", "touch1", "touch2", "cg+touch", "cg+pf", "old")   # = full's values
@@ -223,21 +210,6 @@ def regcap_verdict(full: float, capped: float, cap: int, blocks: int, full_block
             f"blocks/SM: {tag}")
 
 
-def dequant_verdict(full: float, no_sub: float | None, no_dq: float) -> list[str]:
-    bar = VERDICT_BARS["dequant"]
-    out = [f"int4 -> fp16 conversion: no-dq {no_dq:.1f} vs full {full:.1f} us ({no_dq / full - 1:+.1%}): "
-           + ("PASS: worth rewriting" if no_dq <= bar * full else f"below the bar (<= {bar:.0%} of full)")]
-    if no_sub is not None:
-        out.append(f"of which the offset subtract: no-sub {no_sub:.1f} us ({no_sub / full - 1:+.1%})")
-    return out
-
-
-def stage_verdict(full: float, name: str, t: float) -> str:
-    bar = VERDICT_BARS["stage-cost"]
-    return (f"{name}: {t:.1f} vs full {full:.1f} us ({t / full - 1:+.1%}): "
-            + ("PASS: this stage is the limit" if t <= bar * full else f"below the bar (<= {bar:.0%} of full)"))
-
-
 def n_warps(grid: tuple[int, int, int], block: int) -> int:
     """Warps in a launch: block is the thread count (an int, as Probe.__call__ and blocks_per_sm take it)."""
     return grid[0] * grid[1] * grid[2] * (block // 32)
@@ -253,15 +225,6 @@ def tally_summary(t) -> dict:
     return {"pages": pages, "share": [x / loop if loop else 0.0 for x in tot],
             "per_page": [x / pages if pages else 0.0 for x in tot], "loop_per_page": loop / pages if pages else 0.0,
             "busiest_warp": busiest}
-
-
-def qk2_verdict(one: dict, two: dict, names: tuple[str, str]) -> str:
-    qk = STAGES.index("3 QK mma")
-    a, b = one["per_page"][qk], two["per_page"][qk]
-    bar = VERDICT_BARS["qk2"]
-    return (f"QK with two accumulators ({names[1]} vs {names[0]}): {b:.0f} vs {a:.0f} cycles per page "
-            f"({b / a - 1:+.1%}); whole loop {two['loop_per_page']:.0f} vs {one['loop_per_page']:.0f}: "
-            + ("PASS: MMA-result latency is the limit" if b <= bar * a else f"below the bar (<= {bar:.0%})"))
 
 
 def tally_lines(name: str, s: dict, mhz: float | None) -> list[str]:
@@ -411,10 +374,6 @@ def run_shape(S: int, N: int, a) -> dict:
         if name in TALLY and grid[2] == 1:
             if name == "tally" and not torch.equal(out, full_out[0]):
                 raise SystemExit("decode_probe: tally gives different output from full")
-            if name == "tally-qk2":                     # fp32 QK sums reassociated: close, not equal
-                diff = (out.float() - full_out[0].float()).abs().max().item()
-                if not diff <= 1e-2 * full_out[0].float().abs().max().item():
-                    raise SystemExit(f"decode_probe: tally-qk2 output too far from full (max |diff| {diff:.3g})")
         same = base in SAME_OUTPUT or (cap and base == "full")    # register caps change no arithmetic
         if same:
             got = (out.clone(), work.clone())
@@ -521,9 +480,6 @@ def report(r: dict) -> list[str]:
               if has("cg+touch", "cg+pf") else ()),
             *(("- " + s for s in q_verdict(base, rows["q-pad"]["us"], rows["q-reg"]["us"])) if has("q-pad", "q-reg")
               else ()),
-            *(("- " + s for s in dequant_verdict(rows["full"]["us"], rows.get("no-sub", {}).get("us"),
-                                                  rows["no-dq"]["us"])) if has("no-dq") else ()),
-            *("- " + stage_verdict(rows["full"]["us"], n, rows[n]["us"]) for n in ("no-mma", "no-softmax") if n in rows),
             *("- " + regcap_verdict(rows["full"]["us"], v["us"], split_variant(n)[1], v["blocks/SM"],
                                     rows["full"]["blocks/SM"])
               for n, v in rows.items() if n.startswith("full@r")),
@@ -532,7 +488,6 @@ def report(r: dict) -> list[str]:
     tallies = r.get("tallies", {})
     for n, t in tallies.items():
         out += tally_lines(n, t, mhz)
-    out += ["- " + qk2_verdict(tallies[o], tallies[t], (o, t)) for o, t in QK2_PAIRS if o in tallies and t in tallies]
     return out
 
 
