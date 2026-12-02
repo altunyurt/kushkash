@@ -19,7 +19,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     touch2     MODE 11: touch1 two pages ahead
     cg+touch   MODE 13: code loads past L1 (ld.global.cg) + touch1
     cg+pf      MODE 14: code loads past L1 + full+pf
-    old        MODE 15: the kernel before the scale staging (main up to 0.6.2)
+    old        MODE 15: full without the scale staging (= 0.6.2's kernel only up to 0.6.3; later kernel changes
+               apply to it too: compare releases by checking each out)
     tally      MODE 21: full + SM cycles per page-loop stage (clock64), per warp; split-K 1 shapes only
     tally-math MODE 20: math (pages pinned to L1) + the same cycle tallies: where the math floor goes
 

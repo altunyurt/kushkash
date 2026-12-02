@@ -22,6 +22,7 @@
 # into one scalar per head. Codes become floats with prmt (byte under an exponent) + one
 # add, instead of int->float conversion instructions.
 
+from std.sys.info import _is_sm_100x_or_newer
 from std.math import exp
 from std.memory import stack_allocation, bitcast
 from std.sys import inlined_assembly, size_of
@@ -649,7 +650,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     fragments held in registers; 8 = k scale / bias from the first page (v real); 9 = v scale / bias from the first
     page (k real); 10 = 5 with real loads instead of the prefetch hint; 11 = 10 two pages ahead; 12 rejected (was 0
     under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
-    scale staging (the kernel before it); 16-19 retired (2026-12-02: timing-only removals of the int4 conversion, the
+    scale staging; 16-19 retired (2026-12-02: timing-only removals of the int4 conversion, the
     MMAs, the softmax; results in the project's results docs); 20 / 21 = 2 / 0 tallying SM cycles per page-loop
     stage into part_ml (split-K 1; outputs correct, part_ml overwritten). 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
@@ -874,8 +875,15 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                     else:
                         qh4 = qhp.unsafe_load[width=4, alignment=8](gq * RSH + dd) if hv else SIMD[DType.float16, 4](0)
                 else:
-                    q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j) if hv else SIMD[DType.float32, 4](0)
-                    qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j) if hv else SIMD[DType.float16, 4](0)
+                    comptime if D <= 128:
+                        # padding lanes (g >= G) read head G - 1: their scores and P are zeroed below (hv), and no
+                        # select here keeps the loads unpredicated (sm_100: -60 MOV / CS2R per page). D 256: the
+                        # extra live registers spill more (sm_89), so it keeps the select
+                        q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j)
+                        qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j)
+                    else:
+                        q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j) if hv else SIMD[DType.float32, 4](0)
+                        qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j) if hv else SIMD[DType.float16, 4](0)
                 var a4 = qh4 * ks16.slice[4, offset=4 * j]()
                 afr.unsafe_store(kt * 8, SIMD[DType.float16, 8](a4[0], a4[1], 0, 0, a4[2], a4[3], 0, 0))
                 kbs4 = q4.fma(kb4, kbs4)
@@ -946,14 +954,27 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
         # 5. PV: O^T[dims x heads] += V^T . P^T
         var r8 = lane % 8
         var q8 = lane // 8
-        comptime for kt2 in range(2):
-            var b4 = pfr.unsafe_load[width=4](kt2 * 4)
-            var tok = kt2 * 16 + r8 + (8 if q8 >= 2 else 0)
+        comptime if _is_sm_100x_or_newer() and D <= 128:   # D 256: more spill instead (ptxas sm_100a)
+            # sm_100's ptxas copies every o accumulator into fresh registers around its MMAs (64 MOV per page);
+            # a fresh accumulator per page plus one paired add keeps o in place (-49 instructions per page, sm_100a)
             comptime for mt in range(MT):
-                var a8 = ld_matrix[8, transpose=True](vst.unsafe_offset(tok * VS + mt * 16 + (8 if q8 % 2 == 1 else 0)))
-                var c4 = o.unsafe_load[width=4](mt * 4)
-                mma(c4, a8, b4, c4)
-                o.unsafe_store(mt * 4, c4)
+                var c4 = SIMD[DType.float32, 4](0)
+                comptime for kt2 in range(2):
+                    var tok = kt2 * 16 + r8 + (8 if q8 >= 2 else 0)
+                    var a8 = ld_matrix[8, transpose=True](
+                        vst.unsafe_offset(tok * VS + mt * 16 + (8 if q8 % 2 == 1 else 0)))
+                    mma(c4, a8, pfr.unsafe_load[width=4](kt2 * 4), c4)
+                o.unsafe_store(mt * 4, o.unsafe_load[width=4](mt * 4) + c4)
+        else:
+            comptime for kt2 in range(2):
+                var b4 = pfr.unsafe_load[width=4](kt2 * 4)
+                var tok = kt2 * 16 + r8 + (8 if q8 >= 2 else 0)
+                comptime for mt in range(MT):
+                    var a8 = ld_matrix[8, transpose=True](
+                        vst.unsafe_offset(tok * VS + mt * 16 + (8 if q8 % 2 == 1 else 0)))
+                    var c4 = o.unsafe_load[width=4](mt * 4)
+                    mma(c4, a8, b4, c4)
+                    o.unsafe_store(mt * 4, c4)
         syncwarp()
         _tick[CL, 6](tacc, t0)                          # step 5 done
         lp = nxt
