@@ -11,8 +11,8 @@ compressed cache directly. The kernels run on NVIDIA GPUs and on CPUs.
 | Tokens held | 2.9–3.5x (higher at long context) |
 | Perplexity | about +0.1%; no measurable growth up to 128k tokens, idle or under full load |
 | GSM8K accuracy | unchanged |
-| Serving throughput | depends on the GPU: 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.7–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 1.68x, RTX PRO 6000 2.25x) |
-| Not covered | MLA and sliding-window models (refused), hybrid models outside vLLM, Mamba-2 hybrids, H100 / B200, tensor-parallel throughput, non-hybrid models above 8B except one ([Qwen2.5-72B-AWQ](#larger-model-qwen25-72b-instruct-awq)) |
+| Serving throughput | depends on the GPU: 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.1–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 80 GB 1.68x, RTX PRO 6000 2.25x; with 0.6.3's kernel: A100 40 GB 1.81x, B200 1.14x) |
+| Not covered | MLA and sliding-window models (refused), hybrid models outside vLLM, Mamba-2 hybrids, H100 / H200, tensor-parallel throughput, non-hybrid models above 8B except one ([Qwen2.5-72B-AWQ](#larger-model-qwen25-72b-instruct-awq)) |
 
 Outputs are not batch-invariant, with a 16-bit cache too: the same prompt can give slightly different text on a busy
 server, and kushkash int4 changes the top choice at about 1.7x as many positions ([under load](#under-serving-load)).
@@ -46,14 +46,15 @@ one whole wave: every request in flight finishes and is replaced once, so each c
 mix of prompt processing and generation. One run per setting.
 
 kushkash int4 vs vLLM's 16-bit cache, by setup and GPU (vLLM version in brackets). Details below cover the L4 row,
-the RTX PRO 6000 at vLLM 0.31 and the A100 Qwen3-8B-AWQ cell; the other cells are benchmark-book runs
-([chapter 04](#check-the-claims-on-your-own-gpu)) with no further detail here.
+the RTX PRO 6000 at vLLM 0.31 and the Qwen3-8B-AWQ cells of the A100s and the B200; the other cells are
+benchmark-book runs ([chapter 04](#check-the-claims-on-your-own-gpu)) with no further detail here. The A100 40 GB and
+B200 cells ran 0.6.3's decode kernel, the others 0.6.2's.
 
-| Setup | L4 | RTX PRO 6000 | A100 80 GB |
-|---|---|---|---|
-| Qwen2.5-7B-Instruct, 4 GiB KV cache | 2.61x (0.31) | 2.38x (0.34) | 2.14x (0.34) |
-| Qwen2.5-7B-Instruct, 24 GiB KV cache | does not fit | 2.22x (0.34) | 1.63x (0.34) |
-| Qwen3-8B-AWQ, `--gpu-memory-utilization 0.90` | not run | 2.22x (0.31), 2.25x (0.34) | 1.68x (0.34) |
+| Setup | L4 | RTX PRO 6000 | A100 80 GB | A100 40 GB | B200 |
+|---|---|---|---|---|---|
+| Qwen2.5-7B-Instruct, 4 GiB KV cache | 2.61x (0.31) | 2.38x (0.34) | 2.14x (0.34) | not run | not run |
+| Qwen2.5-7B-Instruct, 24 GiB KV cache | does not fit | 2.22x (0.34) | 1.63x (0.34) | not run | not run |
+| Qwen3-8B-AWQ, `--gpu-memory-utilization 0.90` | not run | 2.22x (0.31), 2.25x (0.34) | 1.68x (0.34) | 1.81x (0.34) | 1.14x (0.34) |
 
 ### Against the other 4-bit formats (Qwen3-8B-AWQ, RTX PRO 6000, vLLM 0.31)
 
@@ -78,6 +79,22 @@ the RTX PRO 6000 at vLLM 0.31 and the A100 Qwen3-8B-AWQ cell; the other cells ar
   58.5 vs 119.8 ms per step, 1,914 vs 3,218 tok/s. The int4 step is 2.05x the 16-bit step there, against 1.52x in the
   table above (vLLM 0.31; both calculated). The vLLM 0.34 run on this GPU recorded no step times, so the version's
   share of that gap is Unknown, and so is the cause on the A100 (dequantization compute or memory traffic).
+- **A100 40 GB and B200 (vLLM 0.34, kushkash 0.6.3; 3 and 2 runs per format, each spread under 0.1%).**
+
+  | GPU | 16-bit tok/s | kushkash int4 tok/s | vs 16-bit | Requests in flight | Time per step |
+  |---|---|---|---|---|---|
+  | A100-SXM4-40GB | 1,675 | 3,039 | **1.81x** | 49 / 165 | 29.2 / 54.6 ms |
+  | B200 | 6,371 | 7,240 | **1.14x** | 264 / 898 | 41.6 / 125.0 ms |
+
+  The gain shrinks where the model's weight matrix products, not the cache, set the step time: their cost grows with
+  the 3.4x more requests kushkash int4 holds. At an equal batch of 49 requests kushkash int4 is 1.36x faster than the
+  16-bit cache (A100 40 GB, vLLM 0.31). On the B200, vLLM with these 4-bit AWQ weights took 0.040 ms per request per
+  decode step (16-token prompts, slope between 128 and 512 requests), against 0.009 ms for bf16 matrix products of
+  the model's shapes alone (random weights, so a lower bound); both measured with one-off scripts outside this
+  repository. Not measured: serving on the B200 with 16-bit or FP8 weights.
+- **0.6.3's decode kernel** (each page's scale block copied to shared memory one page ahead) against 0.6.2's, kernel
+  alone (`bench/decode_probe.py`, 128 sequences x 4,096 tokens): A100 80 GB -15.6%, B200 -17.8%, RTX PRO 6000 -1.6%,
+  L4 -0.8% (the last two are limited by memory bandwidth).
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 1.
 
@@ -804,8 +821,8 @@ helps if attention can read it without unpacking all of it into a full-size copy
    server load with either cache ([under load](#under-serving-load)).
 6. **All performance numbers are GPU numbers.** The CPU kernels match the GPU's pages; no CPU performance is claimed.
 7. **Not measured yet:** contexts beyond 128k, long context on more than two model families, Llama through SGLang,
-   H100 / B200 (including vLLM's `nvfp4` cache), tensor-parallel throughput, the tensor-core kernel under tensor
-   parallelism, 4+ GPUs, the RAM tier under concurrent sessions.
+   H100 / H200, quality on the B200, vLLM's `nvfp4` cache, tensor-parallel throughput, the tensor-core kernel under
+   tensor parallelism, 4+ GPUs, the RAM tier under concurrent sessions.
 
 Tried and ruled out (measured or reasoned): an 8-bit exact key buffer, low-rank values, per-layer bit widths, lower
 bits for older pages, 2 and 3 bits (everywhere or per page), page skipping, special treatment of the first tokens,
