@@ -1,4 +1,5 @@
 """CPU checks for bench/decode_probe.py: the shared-memory pinning arithmetic and the verdict bars."""
+import pytest
 import os
 import sys
 
@@ -136,3 +137,14 @@ def test_retired_probe_modes_are_gone():
     gone = ("no-sub", "no-dq", "no-mma", "no-softmax", "tally-math-qk2", "tally-qk2")
     assert not set(gone) & set(dp.MODES) and not {16, 17, 18, 19, 22, 23} & set(dp.MODES.values())
     assert dp.TALLY == ("tally", "tally-math")
+
+
+def test_s8qk_variant_and_verdict():
+    assert dp.MODES["s8qk"] == 24
+    a = dp.parse_args(["--variants", "full,old,loads,math,s8qk"])
+    assert "s8qk" in a.variants
+    with pytest.raises(SystemExit):
+        dp.parse_args(["--variants", "full,old,loads,math,s8qk", "--bits", "8"])
+    v = dp.s8qk_verdict(230.0, 210.0, 1e-3, 1.0)
+    assert "PASS" in v[0] and "0.10% of max" in v[1]
+    assert "below the bar" in dp.s8qk_verdict(230.0, 225.0, 1e-3, 1.0)[0]

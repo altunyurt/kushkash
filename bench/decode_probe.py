@@ -22,6 +22,8 @@ Variants (the same kernel source, MODE in kush_decode_tc; MODE 0 builds the PTX 
     old        MODE 15: full without the scale staging (= 0.6.2's kernel only up to 0.6.3; later kernel changes
                apply to it too: compare releases by checking each out)
     tally      MODE 21: full + SM cycles per page-loop stage (clock64), per warp; split-K 1 shapes only
+    s8qk       MODE 24: full with QK on int8 tensor cores (q rounded to int8 per page and q head; D 128, int4
+               only); output checked close to full's (the report prints the max difference)
     tally-math MODE 20: math (pages pinned to L1) + the same cycle tallies: where the math floor goes
 
 Since the scale staging became the default, `full` is the staged kernel; scales@L1 ... cg+pf vary the old kernel and
@@ -71,13 +73,16 @@ VERDICT_BARS = {"explains": 0.85,      # a side "explains" the kernel if it alon
                 "cg": 0.95,            # cg+touch / cg+pf <= 95% of full -> the code stream evicts the scales
                 "staged": 0.90,        # (production, 2026-11-30) A100: full <= 90% of old at 128 x 4096 and 16 x 16384
                 "no-regress": 1.03,    # any GPU: full <= 103% of old
-                "regcap": 0.90}        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
+                "regcap": 0.90,        # (2026-12-01, B200 static SASS) full@rN <= 90% of full -> occupancy is the lever
+                "s8qk": 0.95,          # (2026-12-02, SASS: -6.6% sm_80, -8.7% sm_90, -8.1% sm_100 instructions)
+                "s8qk-err": 2e-2}      # s8qk output: max |out - full| <= 2% of max |full|
 # Retired 2026-12-02 (bars and results in the project's results docs): no-sub / no-dq (MODE 16 / 17, dequant <= 80%),
 # no-mma / no-softmax (18 / 19, stage <= 85%), tally-math-qk2 / tally-qk2 (22 / 23, QK row <= 75%). None met its bar.
 
 MODES = {"full": 0, "loads": 1, "math": 2, "scales@L1": 3, "codes@L1": 4, "full+pf": 5, "q-pad": 6, "q-reg": 7,
          "k-scales@L1": 8, "v-scales@L1": 9, "touch1": 10, "touch2": 11, "cg+touch": 13, "cg+pf": 14,
-         "old": 15, "tally-math": 20, "tally": 21}
+         "old": 15, "tally-math": 20, "tally": 21,
+         "s8qk": 24}
 TALLY = ("tally", "tally-math")
 STAGES = ("next codes issued", "scale block wait", "1 A frags + K bias", "2 stage V", "3 QK mma", "4 softmax",
           "5 PV mma")
@@ -201,6 +206,14 @@ def cap_registers(text: str, n: int) -> str:
     if m is None:
         raise SystemExit("decode_probe: no .entry in the PTX")
     return text[:m.end()] + f"\n.maxnreg {n}" + text[m.end():]
+
+
+def s8qk_verdict(full_us: float, s8_us: float, err: float, ref: float) -> list[str]:
+    bar = VERDICT_BARS["s8qk"]
+    rel = err / ref if ref else float("inf")
+    return [f"QK on int8 tensor cores: s8qk {s8_us:.1f} vs full {full_us:.1f} us ({s8_us / full_us - 1:+.1%}): "
+            + ("PASS" if s8_us <= bar * full_us else f"below the bar (<= {bar:.0%} of full)"),
+            f"s8qk output: max |out - full| = {err:.3g} ({rel:.2%} of max |full|; bar {VERDICT_BARS['s8qk-err']:.0%})"]
 
 
 def regcap_verdict(full: float, capped: float, cap: int, blocks: int, full_blocks: int) -> str:
@@ -360,7 +373,7 @@ def run_shape(S: int, N: int, a) -> dict:
     ref = seen["ref"]
     nbytes = c.memory().quantized_bytes
 
-    ks, tallies, full_out = {}, {}, None
+    ks, tallies, full_out, s8err = {}, {}, None, {}
     # checked eager launch (a fault names it); full first: every output check compares with full's
     for name in sorted(a.variants, key=lambda n: n != "full"):
         base, cap = split_variant(name)
@@ -372,6 +385,13 @@ def run_shape(S: int, N: int, a) -> dict:
             torch.cuda.synchronize()
         except Exception as e:
             raise SystemExit(f"decode_probe: variant {name!r} (MODE {MODES[base]}) faulted on its first launch: {e}")
+        if name == "s8qk":                              # q rounded to int8: close to full, not equal
+            ref = full_out[0].float().abs().max().item()
+            err = (out.float() - full_out[0].float()).abs().max().item()
+            s8err.update(err=err, ref=ref)
+            if not err <= VERDICT_BARS["s8qk-err"] * ref:
+                raise SystemExit(f"decode_probe: s8qk output too far from full (max |diff| {err:.3g}, "
+                                 f"max |full| {ref:.3g})")
         if name in TALLY and grid[2] == 1:
             if name == "tally" and not torch.equal(out, full_out[0]):
                 raise SystemExit("decode_probe: tally gives different output from full")
@@ -449,7 +469,7 @@ def run_shape(S: int, N: int, a) -> dict:
     del x, y, c, q, out, work, ref, graphs
     torch.cuda.empty_cache()
     return {"mhz": mhz, "shape": f"{S} x {N}", "kernel": cfg.kernels()["decode"], "split-K": grid[2], "grid": grid,
-            "rows": rows, "rounds": a.rounds, "tallies": tallies}
+            "rows": rows, "rounds": a.rounds, "tallies": tallies, "s8err": s8err}
 
 
 def report(r: dict) -> list[str]:
@@ -484,6 +504,8 @@ def report(r: dict) -> list[str]:
             *("- " + regcap_verdict(rows["full"]["us"], v["us"], split_variant(n)[1], v["blocks/SM"],
                                     rows["full"]["blocks/SM"])
               for n, v in rows.items() if n.startswith("full@r")),
+            *(("- " + s for s in s8qk_verdict(rows["full"]["us"], rows["s8qk"]["us"], r["s8err"]["err"],
+                                              r["s8err"]["ref"])) if has("s8qk") and r.get("s8err") else ()),
             *per_round, ""]
     mhz = r.get("mhz")
     tallies = r.get("tallies", {})
@@ -541,6 +563,8 @@ def parse_args(argv=None):
     if any(not 32 <= c <= 255 for c in caps):
         ap.error("--regcap values must be 32..255")
     a.variants = tuple(dict.fromkeys((*a.variants, *(f"{b}@r{c}" for c in caps for b in ("full", "math")))))
+    if "s8qk" in a.variants and (a.bits != 4 or a.dim != 128):
+        ap.error("s8qk is prototyped for --bits 4 --dim 128 only")
     missing = [v for v in need if v not in a.variants]
     if missing:
         ap.error(f"the report needs {', '.join(missing)}")

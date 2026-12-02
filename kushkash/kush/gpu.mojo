@@ -26,6 +26,7 @@ from std.sys.info import _is_sm_100x_or_newer
 from std.math import exp
 from std.memory import stack_allocation, bitcast
 from std.sys import inlined_assembly, size_of
+from std.sys.intrinsics import llvm_intrinsic, _RegisterPackType
 from max.gpu import thread_idx, block_idx, barrier, syncwarp
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, load, CacheOperation
 from max.gpu.primitives import warp
@@ -423,6 +424,14 @@ def _tick[CL: Bool, K: Int](mut tacc: SIMD[DType.uint64, 8], mut t0: UInt64):
 
 
 @always_inline
+def _mma_s8(a: SIMD[DType.uint32, 4], b: SIMD[DType.uint32, 2], c: SIMD[DType.int32, 4]) -> SIMD[DType.int32, 4]:
+    """mma.sync m16n8k32 row.col s32 = s8 x s8 + s32 (Ampere+): 4 / 2 / 4 registers per lane."""
+    var r = llvm_intrinsic["llvm.nvvm.mma.m16n8k32.row.col.s8", _RegisterPackType[Int32, Int32, Int32, Int32]](
+        Int32(a[0]), Int32(a[1]), Int32(a[2]), Int32(a[3]), Int32(b[0]), Int32(b[1]), c[0], c[1], c[2], c[3])
+    return SIMD[DType.int32, 4](r[0], r[1], r[2], r[3])
+
+
+@always_inline
 def _nib[SHIFT: Int](w: UInt32) -> UInt32:
     """Nibbles at bit SHIFT of each byte, two's complement -> unsigned (c + 8): ((w >> SHIFT) & 0x0F0F0F0F) ^
     0x08080808 as one LOP3 (lut 0x6A = (a & b) ^ c); written out, the compiler emits an AND and an XOR."""
@@ -652,12 +661,14 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     under another name); 13 = codes loaded past L1 (ld.global.cg) + 10; 14 = codes past L1 + 5; 15 = 0 without the
     scale staging; 16-19 retired (2026-12-02: timing-only removals of the int4 conversion, the
     MMAs, the softmax; results in the project's results docs); 20 / 21 = 2 / 0 tallying SM cycles per page-loop
-    stage into part_ml (split-K 1; outputs correct, part_ml overwritten). 1-11, 13, 14 vary that older kernel.
+    stage into part_ml (split-K 1; outputs correct, part_ml overwritten); 24 = 0 with QK on int8 tensor cores (q rounded
+    to int8 per page and q head; D 128 int4). 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
-    comptime assert 0 <= MODE <= 21 and MODE != 12 and not (16 <= MODE <= 19), (
-        "decode_probe MODE: 0-11, 13-15, 20, 21 (12, 16-19 retired)")
+    comptime assert 0 <= MODE <= 24 and MODE != 12 and not (16 <= MODE <= 19) and MODE != 22 and MODE != 23, (
+        "decode_probe MODE: 0-11, 13-15, 20, 21, 24 (12, 16-19, 22, 23 retired)")
+    comptime assert MODE != 24 or (BITS == 4 and D == 128), "MODE 24 (s8 QK) is prototyped for D 128 int4 only"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4
@@ -672,7 +683,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and (MODE == 0 or MODE == 21)
+    comptime STG = PREFETCH and (MODE == 0 or MODE == 21 or MODE == 24)
+    comptime S8 = MODE == 24                           # probe: QK on int8 tensor cores (q -> s8 per page and head)
     comptime CL = MODE == 20 or MODE == 21             # probe: per-stage SM cycle tallies (see the end of the kernel)
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
@@ -746,6 +758,8 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     var l = Float32(0)
     var vbacc = Float32(0)
     var afr = stack_allocation[KT * 8, Float16]()
+    var afh = stack_allocation[KT * 4, Float16]()      # S8: q' = q * k_scale (fp16) before int8 rounding
+    var afq = stack_allocation[HT * 4, UInt32]()       # S8: A fragments, m16n8k32 (rows g + 8 zero)
     var sacc = stack_allocation[8, Float32]()
     var pfr = stack_allocation[8, Float16]()
     var kw = stack_allocation[NKW, UInt32]()
@@ -886,9 +900,34 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                         q4 = qsm.unsafe_load[width=4, alignment=16](gq * D + base0 + 4 * j) if hv else SIMD[DType.float32, 4](0)
                         qh4 = qh.unsafe_load[width=4, alignment=8](gq * D + base0 + 4 * j) if hv else SIMD[DType.float16, 4](0)
                 var a4 = qh4 * ks16.slice[4, offset=4 * j]()
-                afr.unsafe_store(kt * 8, SIMD[DType.float16, 8](a4[0], a4[1], 0, 0, a4[2], a4[3], 0, 0))
+                comptime if S8:
+                    afh.unsafe_store(kt * 4, a4)
+                else:
+                    afr.unsafe_store(kt * 8, SIMD[DType.float16, 8](a4[0], a4[1], 0, 0, a4[2], a4[3], 0, 0))
                 kbs4 = q4.fma(kb4, kbs4)
         var kbs = _quad_sum(kbs4.reduce_add())
+        var s8scale = Float32(0)
+        comptime if S8:
+            # one int8 scale per (page, q head): the head's |q'| max over its 4 lanes. fp16 x * (127 / max) + 1536
+            # leaves round(x * 127 / max) in the low byte of each half (1536 + v, |v| <= 127, is exact in fp16);
+            # one prmt packs 4 such bytes. K bytes are 16 * code (nibble in the high half of a byte): exact s8
+            var am2 = abs(afh.unsafe_load[width=2](0))
+            comptime for i in range(1, KT * 2):
+                am2 = max(am2, abs(afh.unsafe_load[width=2](i * 2)))
+            var amax = _quad_max(max(am2[0], am2[1]).cast[DType.float32]())
+            var inv = Float32(127) / amax if amax > 0 else Float32(0)
+            s8scale = amax / Float32(127 * 16)
+            var invh = SIMD[DType.float16, 4](inv.cast[DType.float16]())
+            var mag = SIMD[DType.float16, 4](1536)
+            comptime for kk in range(HT):
+                var lo = bitcast[DType.uint32, 2](afh.unsafe_load[width=4](kk * 4).fma(invh, mag))
+                var hi = bitcast[DType.uint32, 2](afh.unsafe_load[width=4]((kk + HT) * 4).fma(invh, mag))
+                afq[unsafe_offset=kk * 4 + 0] = inlined_assembly["prmt.b32 $0, $1, $2, 0x6420;", UInt32,
+                                                                 constraints="=r,r,r"](lo[0], lo[1])
+                afq[unsafe_offset=kk * 4 + 1] = UInt32(0)
+                afq[unsafe_offset=kk * 4 + 2] = inlined_assembly["prmt.b32 $0, $1, $2, 0x6420;", UInt32,
+                                                                 constraints="=r,r,r"](hi[0], hi[1])
+                afq[unsafe_offset=kk * 4 + 3] = UInt32(0)
 
         _tick[CL, 2](tacc, t0)                          # step 1 done
         # 2. stage the V chunks this lane loaded (_load_page_tc) as exact fp16 codes: slab j, row j*RPI + vrow,
@@ -908,7 +947,16 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
 
         _tick[CL, 3](tacc, t0)                          # step 2 done
         # 3. QK^T: 4 token tiles x KT k-tiles
-        comptime for nt in range(4):
+        comptime if S8:                                 # 4 token tiles x HT k32-tiles, int8 x int8 -> s32
+            comptime for nt in range(4):
+                var acc = SIMD[DType.int32, 4](0)
+                comptime for kk in range(HT):
+                    var wv = kw[unsafe_offset=(nt * NC + kk // 4) * 4 + kk % 4]
+                    var b2 = SIMD[DType.uint32, 2]((wv << 4) & 0xF0F0F0F0, wv & 0xF0F0F0F0)
+                    acc = _mma_s8(afq.unsafe_load[width=4](kk * 4), b2, acc)
+                sacc[unsafe_offset=nt * 2 + 0] = acc[0].cast[DType.float32]() * s8scale + kbs if hv else Float32(0)
+                sacc[unsafe_offset=nt * 2 + 1] = acc[1].cast[DType.float32]() * s8scale + kbs if hv else Float32(0)
+        comptime for nt in range(0 if S8 else 4):
             var acc = SIMD[DType.float32, 4](0)
             comptime for kt in range(KT):
                 var bfr: SIMD[DType.float16, 4]
