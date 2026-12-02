@@ -622,7 +622,7 @@ def _rescale_ot[MT: Int](o: LF32P, ca: Float32, cb: Float32):
 def _blk[MODE: Int](bt: I32P, lp: Int, first: Int) -> Int:
     """Block id of page lp for the codes. MODE 2 / 4 (bench/decode_probe.py) pin every page of a warp to its first
     one, so the codes come from L1."""
-    comptime if MODE == 2 or MODE == 4 or MODE == 20:
+    comptime if MODE == 2 or MODE == 4 or MODE == 20 or MODE == 22:
         return Int(bt[unsafe_offset=first])
     return Int(bt[unsafe_offset=lp])
 
@@ -684,11 +684,12 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     scale staging (the kernel before it); 16 / 17 (int4, timing only) = 0 without the code offset subtract / without
     any int4 -> fp16 conversion; 18 / 19 (timing only) = 0 with each MMA replaced by an integer op + fp32 add / without
     the softmax (scores straight into P); 20 / 21 = 2 / 0 tallying SM cycles per page-loop stage into part_ml
-    (split-K 1; outputs correct, part_ml overwritten). 1-11, 13, 14 vary that older kernel.
+    (split-K 1; outputs correct, part_ml overwritten); 22 / 23 = 20 / 21 with two partial QK accumulators per
+    token tile (dependent MMA chains KT -> KT / 2; fp32 sums reassociated). 1-11, 13, 14 vary that older kernel.
     Static shared memory: _build.GpuConfig.decode_smem mirrors these stack_allocations (NW is picked from it)."""
     comptime assert D % 128 == 0, "tensor-core path needs D % 128 == 0 (use kush_decode)"
     comptime assert G <= 8, "tensor-core path supports up to 8 q heads per kv head"
-    comptime assert 0 <= MODE <= 21 and MODE != 12, "decode_probe MODE: 0-11 or 13-21 (12 retired: it equalled MODE 0)"
+    comptime assert 0 <= MODE <= 23 and MODE != 12, "decode_probe MODE: 0-11 or 13-23 (12 retired: it equalled MODE 0)"
     comptime DC = row_bytes[D, BITS]()
     comptime NC = DC // 64
     comptime NKW = 4 * NC * 4
@@ -703,8 +704,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and (MODE == 0 or (MODE >= 16 and MODE != 20))
-    comptime CL = MODE == 20 or MODE == 21             # probe: per-stage SM cycle tallies (see the end of the kernel)
+    comptime STG = PREFETCH and (MODE == 0 or (MODE >= 16 and MODE != 20 and MODE != 22))
+    comptime CL = MODE >= 20                           # probe: per-stage SM cycle tallies (see the end of the kernel)
+    comptime QK2 = MODE == 22 or MODE == 23            # probe: two partial QK accumulators per token tile
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
     comptime CH = DC // 16                            # 16-byte V chunks per token row
@@ -933,6 +935,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
         # 3. QK^T: 4 token tiles x KT k-tiles
         comptime for nt in range(4):
             var acc = SIMD[DType.float32, 4](0)
+            var acc2 = SIMD[DType.float32, 4](0)        # QK2: odd k-tiles (chains of KT / 2 dependent MMAs)
             comptime for kt in range(KT):
                 var bfr: SIMD[DType.float16, 4]
                 comptime if BITS == 8:
@@ -944,7 +947,12 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
                         bfr = _dq4[HALF, 0, MODE](wv)
                     else:
                         bfr = _dq4[HALF, 4, MODE](wv)
-                _mma_or_not[MODE](acc, afr.unsafe_load[width=8](kt * 8), bfr, acc)
+                comptime if QK2 and kt % 2 == 1:
+                    _mma_or_not[MODE](acc2, afr.unsafe_load[width=8](kt * 8), bfr, acc2)
+                else:
+                    _mma_or_not[MODE](acc, afr.unsafe_load[width=8](kt * 8), bfr, acc)
+            comptime if QK2:
+                acc += acc2
             sacc[unsafe_offset=nt * 2 + 0] = acc[0] + kbs if hv else Float32(0)
             sacc[unsafe_offset=nt * 2 + 1] = acc[1] + kbs if hv else Float32(0)
 

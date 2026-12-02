@@ -143,3 +143,10 @@ def test_tally_summary_and_lines():
 
 def test_n_warps_takes_the_launch_block_int():
     assert dp.n_warps((128, 8, 1), 128) == 4096       # run_shape's block is 32 * warps (an int)
+
+
+def test_qk2_verdict_bar():
+    one = dp.tally_summary([[0, 0, 0, 0, 900, 0, 0, 1]])
+    assert "PASS" in dp.qk2_verdict(one, dp.tally_summary([[0, 0, 0, 0, 600, 0, 0, 1]]), ("tally", "tally-qk2"))
+    assert "below the bar" in dp.qk2_verdict(one, dp.tally_summary([[0, 0, 0, 0, 800, 0, 0, 1]]), ("a", "b"))
+    assert dp.MODES["tally-qk2"] == 23 and "tally-math-qk2" in dp.TALLY
