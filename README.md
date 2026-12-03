@@ -11,7 +11,7 @@ compressed cache directly. The kernels run on NVIDIA GPUs and on CPUs.
 | Tokens held | 2.9–3.5x (higher at long context) |
 | Perplexity | about +0.1%; no measurable growth up to 128k tokens, idle or under full load |
 | GSM8K accuracy | unchanged |
-| Serving throughput | depends on the GPU's balance of compute and memory bandwidth ([why](#where-kushkash-pays-off-compute-memory-and-bandwidth)): 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.1–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 80 GB 1.68x, RTX PRO 6000 2.25x; with 0.6.3's kernel: A100 40 GB 1.81x, H100 1.78x, B200 1.14x) |
+| Serving throughput | depends on the GPU's balance of compute and memory bandwidth ([why](#where-kushkash-pays-off-compute-memory-and-bandwidth)): 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.1–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 80 GB 1.68x, RTX PRO 6000 2.25x; with 0.6.3's kernel: A100 40 GB 1.81x, H100 1.78x, B200 1.14x; on the B200 vLLM's `nvfp4` cache serves more, at higher perplexity: [B200](#on-the-b200-against-vllms-fp8-and-nvfp4-caches-qwen3-8b-awq-vllm-034)) |
 | Not covered | MLA and sliding-window models (refused), hybrid models outside vLLM, Mamba-2 hybrids, H200, tensor-parallel throughput, non-hybrid models above 8B except one ([Qwen2.5-72B-AWQ](#larger-model-qwen25-72b-instruct-awq)) |
 
 Outputs are not batch-invariant, with a 16-bit cache too: the same prompt can give slightly different text on a busy
@@ -105,7 +105,8 @@ format on the A100, one on the H100, two on the B200.
   16-bit cache at 2,415 MHz, calculated).
 - Perplexity: WikiText-2 on the same GPU and weights ([section 4](#4-quality-compared-with-vllms-cache-formats));
   GSM8K on these weights: [AWQ weights](#on-awq-4-bit-weights).
-- Not included: vLLM's `nvfp4` cache (needs compute capability 10.x, such as a B200; this GPU is 12.0).
+- Not included: vLLM's `nvfp4` cache (needs compute capability 10.x, such as a B200; this GPU is 12.0). On a B200:
+  [below](#on-the-b200-against-vllms-fp8-and-nvfp4-caches-qwen3-8b-awq-vllm-034).
 - **On an A100 80 GB (vLLM 0.34, 400 W cap): 1.68x.** 16-bit vs kushkash int4: 112 vs 384 requests in flight,
   58.5 vs 119.8 ms per step, 1,914 vs 3,218 tok/s. The int4 step is 2.05x the 16-bit step there, against 1.52x in the
   table above (vLLM 0.31; both calculated). The vLLM 0.34 run on this GPU recorded no step times, so the version's
@@ -130,6 +131,33 @@ format on the A100, one on the H100, two on the B200.
   L4 -0.8% (the last two are limited by memory bandwidth).
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 1.
+
+### On the B200: against vLLM's fp8 and nvfp4 caches (Qwen3-8B-AWQ, vLLM 0.34)
+
+kushkash 0.6.3, `--gpu-memory-utilization 0.90`, 2,048 + 2,048-token requests, one run per cache type, all in one
+session (`bench/rivals.py`); quality on the same weights (`bench/quality.py`: WikiText-2, 128 x 2,048 tokens; GSM8K,
+1,319 questions).
+
+| Cache type | Tokens held | Requests in flight | Time per step | Output tok/s | vs 16-bit |
+|---|---|---|---|---|---|
+| 16-bit (vLLM default) | 1.00x | 264 | 41.8 ms | 6,330 | 1.00x |
+| **kushkash int4** | 3.41x | 899 | 124.9 ms | 7,252 | 1.15x |
+| `fp8` | 2.00x | 526 | 62.4 ms | 8,491 | 1.34x |
+| `nvfp4` | **3.50x** | 922 | 97.5 ms | **9,560** | **1.51x** |
+
+| Cache type | Perplexity | Δ vs 16-bit [95% CI] | Top-1 token same as 16-bit | GSM8K % [95% CI] | Δ points [95% CI] | McNemar p |
+|---|---|---|---|---|---|---|
+| 16-bit | 10.1797 | — | 100% | 93.03 [91.5, 94.3] | — | — |
+| **kushkash int4** | 10.1800 | **+0.0003 [−0.0053, +0.0061]** | **98.3%** | 92.65 [91.1, 93.9] | −0.38 [−1.21, +0.53] | 0.50 |
+| `fp8` | 10.1074 | −0.0723 [−0.0857, −0.0579] | 95.8% | 92.87 [91.4, 94.1] | −0.15 [−1.29, +0.99] | 0.89 |
+| `nvfp4` | 10.2325 | +0.0528 [+0.0212, +0.0857] | 90.6% | 92.65 [91.1, 93.9] | −0.38 [−1.59, +0.83] | 0.64 |
+
+- On the B200, vLLM's `nvfp4` cache holds 3% more tokens than kushkash int4 and serves 1.32x its output; `fp8`
+  serves 1.17x its output with 59% of its tokens.
+- kushkash int4 keeps perplexity at the 16-bit level and changes the top-1 token at 1.7% of positions; `nvfp4` raises
+  perplexity by 0.053 (0.5%) and changes the top-1 token at 9.4%; `fp8` moves perplexity by −0.072 and the top-1
+  token at 4.2%. On GSM8K no cache type differs significantly from the 16-bit cache.
+- On a B200: `nvfp4` for the most output; kushkash int4 where outputs should stay closest to the 16-bit cache's.
 
 ### Against vLLM's 16-bit cache (Qwen2.5-7B-Instruct, L4, vLLM 0.31)
 
@@ -854,7 +882,7 @@ helps if attention can read it without unpacking all of it into a full-size copy
    server load with either cache ([under load](#under-serving-load)).
 6. **All performance numbers are GPU numbers.** The CPU kernels match the GPU's pages; no CPU performance is claimed.
 7. **Not measured yet:** contexts beyond 128k, long context on more than two model families, Llama through SGLang,
-   H200, quality on the B200, vLLM's `nvfp4` cache, tensor-parallel throughput, the tensor-core kernel under
+   H200, vLLM's `nvfp4` cache on GPUs other than the B200, tensor-parallel throughput, the tensor-core kernel under
    tensor parallelism, 4+ GPUs, the RAM tier under concurrent sessions.
 
 Tried and ruled out (measured or reasoned): an 8-bit exact key buffer, low-rank values, per-layer bit widths, lower
