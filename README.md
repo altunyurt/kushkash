@@ -11,7 +11,7 @@ compressed cache directly. The kernels run on NVIDIA GPUs and on CPUs.
 | Tokens held | 2.9–3.5x (higher at long context) |
 | Perplexity | about +0.1%; no measurable growth up to 128k tokens, idle or under full load |
 | GSM8K accuracy | unchanged |
-| Serving throughput | depends on the GPU: 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.1–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 80 GB 1.68x, RTX PRO 6000 2.25x; with 0.6.3's kernel: A100 40 GB 1.81x, H100 1.78x, B200 1.14x) |
+| Serving throughput | depends on the GPU's balance of compute and memory bandwidth ([why](#where-kushkash-pays-off-compute-memory-and-bandwidth)): 2.1–2.6x with a 4 GiB cache (A100 2.14x, RTX PRO 6000 2.38x, L4 2.61x); 1.1–2.3x on Qwen3-8B-AWQ at 90% of GPU memory (A100 80 GB 1.68x, RTX PRO 6000 2.25x; with 0.6.3's kernel: A100 40 GB 1.81x, H100 1.78x, B200 1.14x) |
 | Not covered | MLA and sliding-window models (refused), hybrid models outside vLLM, Mamba-2 hybrids, H200, tensor-parallel throughput, non-hybrid models above 8B except one ([Qwen2.5-72B-AWQ](#larger-model-qwen25-72b-instruct-awq)) |
 
 Outputs are not batch-invariant, with a 16-bit cache too: the same prompt can give slightly different text on a busy
@@ -25,7 +25,9 @@ server, and kushkash int4 changes the top choice at about 1.7x as many positions
 - **What it buys you:** more requests in flight on the same GPU, longer contexts before memory runs out, and less
   memory traffic per decode step.
 - **Where it helps:** when the KV cache is the bottleneck: many concurrent requests, long prompts, long outputs.
-  With a few short requests, model weights dominate memory and time, and you will see little difference.
+  With a few short requests, model weights dominate memory and time, and you will see little difference. The gain
+  is also smaller where the model's weight matrix products are slow, as with 4-bit AWQ weights on a B200
+  ([compute, memory and bandwidth](#where-kushkash-pays-off-compute-memory-and-bandwidth)).
 - **Accuracy:** close to a 16-bit cache, including on models whose keys have large per-channel offsets (for example
   Qwen2.x), where vLLM's 8-bit float caches and its per-token 4-bit cache break down
   ([comparison](#4-quality-compared-with-vllms-cache-formats)).
@@ -55,6 +57,35 @@ and B200 cells ran 0.6.3's decode kernel, the others 0.6.2's.
 | Qwen2.5-7B-Instruct, 4 GiB KV cache | 2.61x (0.31) | 2.38x (0.34) | 2.14x (0.34) | not run | not run | not run |
 | Qwen2.5-7B-Instruct, 24 GiB KV cache | does not fit | 2.22x (0.34) | 1.63x (0.34) | not run | not run | not run |
 | Qwen3-8B-AWQ, `--gpu-memory-utilization 0.90` | not run | 2.22x (0.31), 2.25x (0.34) | 1.68x (0.34) | 1.81x (0.34) | 1.78x (0.34) | 1.14x (0.34) |
+
+### Where kushkash pays off: compute, memory and bandwidth
+
+With the queue full, every request in flight produces one token per decode step, so output tokens/s tracks
+1 ÷ (step time per request in flight) (within 1% in the table below). Holding more requests does not raise throughput by itself; the gain is how
+much cheaper each request's share of a step becomes.
+
+```
+step = weight matrix products (grow with requests in flight; the cache does not change them) + attention
+
+16-bit cache   |== weights ==|=========== attention: 3.46x the bytes ===========|
+kushkash int4  |== weights ==|==== attention: fewer bytes, more work per byte ====|
+```
+
+| Qwen3-8B-AWQ, vLLM 0.34, 0.6.3 kernel | 16-bit: ms per request | kushkash int4: ms per request | ratio | tok/s ratio |
+|---|---|---|---|---|
+| A100-SXM4-40GB | 0.601 | 0.331 | 1.82 | 1.81x |
+| H100 80GB HBM3 | 0.233 | 0.130 | 1.80 | 1.78x |
+| B200 | 0.158 | 0.139 | 1.13 | 1.14x |
+
+ms per request = measured time per step ÷ measured requests in flight (the per-GPU table below); three runs per
+format on the A100, one on the H100, two on the B200.
+
+- **L4, RTX PRO 6000, A100, H100: 1.6–2.6x.**
+- **B200: 1.14x.** With these 4-bit AWQ weights, vLLM's matrix products took 0.040 ms per request per decode step,
+  against 0.009 ms for bf16 matrix products of the same shapes (both measured, below).
+- **The kushkash int4 kernel is limited by its own arithmetic, not by memory bandwidth** (`bench/decode_probe.py`,
+  128 sequences x 4,096 tokens): its arithmetic alone takes 90% of the kernel's time on the B200 and 92% on the H100,
+  where the kernel reads at 82% of the plain-copy rate.
 
 ### Against the other 4-bit formats (Qwen3-8B-AWQ, RTX PRO 6000, vLLM 0.31)
 
