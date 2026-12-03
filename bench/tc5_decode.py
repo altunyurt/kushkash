@@ -4,21 +4,28 @@ correctness, speed and where the time goes, for the prototype and for the first 
 bench/tc5_decode.mojo runs QK and PV on tcgen05 kind::i8 (Q and the softmax weights rounded to 8 bits, codes exact:
 bench/tc_numerics.py mode i8). Prototype limits: D 128, int4, 4 q heads per kv head, context % 128 == 0, split-K 1.
 
-Variants (MODE bits of the kernel):
-  0   base       first prototype (byte loads, byte unpack, byte transpose of V)
-  1   fastk      32-bit loads, 2-op nibble unpack, 32-bit shared stores (V still transposed byte by byte)
-  3   fastk+mnV  1 + V staged token-major as an MN-major operand (transpose bit): no byte transpose
-  7   mnV swap   3 with LBO / SBO swapped in V's descriptor (the other reading of the MN-major layout)
-  +8  -Q8        Q8 rows built for group 0 only (timing probe, output wrong): cost of the Q8 stage
-  +16 -MMA       no MMA issue / wait (timing probe, output wrong): cost of the tensor-core round trips
+Variants (MODE bits of the kernel, @rN = register cap), run 3: cumulative from run 2's best (fastk+mnV = 3):
+  3          fastk+mnV       run 2: 1,431.6 us (6.29x 0.6.3); Q8 rows 55% of cycles, staging 18%, softmax 17%
+  +32        q8w             Q8 rows built per warp (warp = page, lane = 4 dims) in registers: no CTA barrier / smem
+  +64        ld16            16-byte global loads of the codes
+  +128       mrg             x4 TMEM loads, group max first in the merge (20 exp per thread, not 32)
+  +256       ilp             softmax: the 4 heads' warp reductions interleaved
+  +512       share           V staged into K's buffer after QK: 37 -> 21 KB shared, so registers set occupancy
+  @r96 / @r80 / @r64         register caps: 5 / 6 / 8 CTAs per SM (the uncapped final variant needs 102 registers
+                             = 4 CTAs per SM, which would hide its gains: every step runs at run 2's occupancy, 5)
+  -Q8 / -MMA                 timing probes on 483 @r96 (output wrong): cost of the Q8 stage / MMA round trips
+Model (run 2 fits it): time ~ cycles per group / CTAs per SM. To beat 0.6.3 at full waves: <= ~1.9k SM cycles per
+group, i.e. <= ~9.4k cycles per group at 5 CTAs / SM or <= ~15k at 8.
 Each correct-output variant is first checked in its own process (a bad descriptor can fault the GPU context or
 hang); a variant that fails or hangs is dropped from timing.
 
 Bars (set 2026-12-03 before this run):
   correctness, per variant: vs fp64 emulator rel L2 <= 3e-3 and vs kushkash decode <= 2e-2 (3 or 7 may fail: one
     MN-major reading is wrong by design)
-  speed: reported; kill point for the route: the version with fixes 1-4 of results_2026-12-03_tc5_decode_b200.md
-    must beat 0.6.3 (231.8 us); this run has fixes 1-2
+  decision (fastest correct variant at 1024 x 4096, against 0.6.3 in the same run):
+    <= 1.5x  continue: warp specialization / TMA are expected to close <= 1.5x
+    <= 2.5x  continue only if the tally shows one dominant stage left
+    >  2.5x  STOP the int8 route (no remaining fix is expected to recover 2.5x)
 
   python bench/tc5_decode.py                    # everything, ~8-10 min incl. builds; writes tc5_report.json
   python bench/tc5_decode.py --check-emu-cpu    # no GPU: emulator vs kushkash's CPU decode (harness self-check)
@@ -141,11 +148,17 @@ def build(dtype: torch.dtype, tally: bool = False, mode: int = 0) -> str:
     return out
 
 
-def kernel(ptx: str):
+def kernel(ptx: str, cap=None):
+    """Load a built kernel; cap: `.maxnreg` on the entry (ptxas / driver JIT allocates at most that many registers:
+    sets how many CTAs fit on an SM)."""
     from kushkash._build import mojo_param_types, param_types
     from kushkash._cuda import Kernel
     text = open(ptx).read()
     m = re.search(r"\.visible\s+\.entry\s+(\S+)\(([^)]*)\)", text, re.S)
+    if cap:
+        text = text[:m.end()] + f"\n.maxnreg {cap}" + text[m.end():]
+        ptx = ptx[:-4] + f"_r{cap}.ptx"
+        open(ptx, "w").write(text)
     src = open(os.path.join(HERE, "tc5_decode.mojo")).read()
     types = param_types("tc5_decode", re.findall(r"\.param\s+\.(\w+)", m.group(2)),
                         mojo_param_types(src, "tc5_decode"))
@@ -173,12 +186,18 @@ def timed(fn, iters):
 
 
 NAMES = {0: "base", 1: "fastk", 3: "fastk+mnV", 7: "fastk+mnV swap"}
-CORRECT = [0, 1, 3, 7]
+STEPS = [(32, "+q8w"), (64, "+ld16"), (128, "+mrg"), (256, "+ilp"), (512, "+share")]
+# (mode, register cap). Registers set CTAs per SM (128 threads, 64 K registers; 37 KB shared without share):
+# 92-96 regs -> 5, 80 -> 6, 64 -> 8 (share only: 20.8 KB shared). Cumulative steps run at 96 = run 2's occupancy.
+CORRECT = [(3, None), (35, 96), (99, 96), (227, 96), (483, 96), (483, 80), (995, 80), (995, 64)]
+PROBES = [(491, 96), (499, 96)]                       # 483 without the Q8 stage / without the MMA round trips
+TALLY = [(3, None), (483, 96), (995, 64)]
 
 
-def name(m: int) -> str:
-    n = NAMES[m & 7]
-    return n + (" -Q8" if m & 8 else "") + (" -MMA" if m & 16 else "")
+def name(v) -> str:
+    m, cap = v
+    n = NAMES[m & 7] + "".join(t for b, t in STEPS if m & b)
+    return n + (" -Q8" if m & 8 else "") + (" -MMA" if m & 16 else "") + (f" @r{cap}" if cap else "")
 
 
 def smi() -> dict:
@@ -192,16 +211,16 @@ def smi() -> dict:
         return {"error": str(e)}
 
 
-def check_one(mode: int, S: int, N: int, H: int) -> dict:
+def check_one(mode: int, cap, S: int, N: int, H: int) -> dict:
     """Correctness of one variant (run in a child process)."""
     dtype = torch.bfloat16
-    k = kernel(build(dtype, False, mode))
+    k = kernel(build(dtype, False, mode), cap)
     c, q = make_cache(S, N, H, "cuda", dtype)
     got = tc5(k, c, q)
     torch.cuda.synchronize()
     emu, ref = emulate(c, q), kush_decode(c, q).float()
     e1, e2 = rel(got, emu), rel(got, ref)
-    return {"mode": mode, "vs_emu": e1, "vs_kush4": e2, "emu_vs_kush4": rel(emu, ref),
+    return {"mode": mode, "cap": cap, "vs_emu": e1, "vs_kush4": e2, "emu_vs_kush4": rel(emu, ref),
             "finite": bool(torch.isfinite(got).all()), "pass": bool(e1 <= 3e-3 and e2 <= 2e-2)}
 
 
@@ -215,6 +234,7 @@ def main():
     ap.add_argument("--out", default="tc5_report.json")
     ap.add_argument("--check-emu-cpu", action="store_true")
     ap.add_argument("--one", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--cap", type=int, help=argparse.SUPPRESS)
     a = ap.parse_args()
     S, N = (int(x) for x in a.shape.split(","))
     if N % 128:
@@ -225,7 +245,7 @@ def main():
         print(f"emulator vs kushkash CPU decode: relative L2 {rel(e, r):.2e} (8-bit Q / P rounding only)")
         return
     if a.one is not None:
-        print(json.dumps(check_one(a.one, S, N, a.heads)))
+        print(json.dumps(check_one(a.one, a.cap, S, N, a.heads)))
         return
     cap = torch.cuda.get_device_capability()
     print(f"# tc5_decode: {torch.cuda.get_device_name()} (sm_{cap[0]}{cap[1]}), {S} x {N}, {a.heads} kv heads, G {G}")
@@ -236,8 +256,7 @@ def main():
     dtype = torch.bfloat16
 
     # 1. build every variant in parallel (Mojo -> PTX), ~1-3 min
-    modes = [0, 1, 3, 7, 8, 16, 11, 19, 15, 23]
-    jobs = [(False, m) for m in modes] + [(True, m) for m in CORRECT]
+    jobs = sorted({(False, m) for m, _ in CORRECT + PROBES} | {(True, m) for m, _ in TALLY})
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
         futs = {j: ex.submit(build, dtype, j[0], j[1]) for j in jobs}
     ptx = {}
@@ -250,36 +269,45 @@ def main():
 
     # 2. correctness, each variant in its own process
     rep["correct"] = {}
-    for m in CORRECT:
+    ok = []
+    for v in CORRECT:
+        m, cap = v
         if (False, m) not in ptx:
             continue
+        cmd = [sys.executable, __file__, "--one", str(m), "--shape", a.shape, "--heads", str(a.heads)]
+        if cap:
+            cmd += ["--cap", str(cap)]
         try:
-            r = subprocess.run([sys.executable, __file__, "--one", str(m), "--shape", a.shape, "--heads",
-                                str(a.heads)], capture_output=True, text=True, timeout=300)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             line = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
             res = json.loads(line) if line else {"mode": m, "pass": False, "error": (r.stderr or r.stdout)[-800:]}
         except subprocess.TimeoutExpired:
             res = {"mode": m, "pass": False, "error": "timeout (300 s): hang"}
-        rep["correct"][m] = res
+        rep["correct"][name(v)] = res
+        if res.get("pass"):
+            ok.append(v)
         if "error" in res:
-            print(f"{name(m):16s} ERROR {res['error'][-300:]}")
+            print(f"{name(v):34s} ERROR {res['error'][-300:]}")
         else:
-            print(f"{name(m):16s} vs emu {res['vs_emu']:.2e}  vs kush4 {res['vs_kush4']:.2e}  "
+            print(f"{name(v):34s} vs emu {res['vs_emu']:.2e}  vs kush4 {res['vs_kush4']:.2e}  "
                   f"{'PASS' if res['pass'] else 'FAIL'}")
-    ok = [m for m in CORRECT if rep["correct"].get(m, {}).get("pass")]
-    best = 3 if 3 in ok else (7 if 7 in ok else (1 if 1 in ok else 0))
-    timing = [m for m in ok] + [m | 8 for m in (0, best) if m in ok] + [m | 16 for m in (0, best) if m in ok]
-    timing = [m for m in dict.fromkeys(timing) if (False, m) in ptx]
+    timing = ok + [p for p in PROBES if (p[0] & ~24, p[1]) in ok]
 
     # 3. timing, interleaved rounds, at both shapes
     rep["timing"] = {}
     shapes = [(S, N)] + ([tuple(int(x) for x in a.shape2.split(","))] if a.shape2 else [])
+    med = {}
     for (s2, n2) in shapes:
         c, q = make_cache(s2, n2, a.heads, "cuda", dtype)
-        ks = {m: kernel(ptx[(False, m)]) for m in (timing if (s2, n2) == (S, N) else [0, best])}
+        if (s2, n2) == (S, N):
+            vs = timing
+        else:                                                                    # reference + the 3 fastest correct
+            fast = sorted([v for v in ok if v in med], key=lambda v: med[v])[:3]
+            vs = list(dict.fromkeys([CORRECT[0]] + fast))
+        ks = {v: kernel(ptx[(False, v[0])], v[1]) for v in vs}
         fns = {"kush4 0.6.3": lambda: kush_decode(c, q)}
-        for m, k in ks.items():
-            fns[name(m)] = (lambda k=k: tc5(k, c, q))
+        for v, k in ks.items():
+            fns[name(v)] = (lambda k=k: tc5(k, c, q))
         for f in fns.values():
             timed(f, 3)
         res = {n: [] for n in fns}
@@ -290,9 +318,18 @@ def main():
         rep["timing"][key] = res
         base = sorted(res["kush4 0.6.3"])[a.rounds // 2]
         print(f"\n# timing {key} (median of {a.rounds} rounds x {a.iters}; spread = (max - min) / median)")
-        for n, v in res.items():
-            med = sorted(v)[len(v) // 2]
-            print(f"  {n:24s} {med:9.1f} us  x{med / base:5.2f} of kush4  spread {100 * (max(v) - min(v)) / med:4.1f}%")
+        for n, vals in res.items():
+            md = sorted(vals)[len(vals) // 2]
+            print(f"  {n:34s} {md:9.1f} us  x{md / base:5.2f} of kush4  spread {100 * (max(vals) - min(vals)) / md:4.1f}%")
+        if (s2, n2) == (S, N):
+            med = {v: sorted(res[name(v)])[a.rounds // 2] for v in ks}
+        else:
+            best = min(vs, key=lambda v: sorted(res[name(v)])[a.rounds // 2])
+            ratio = sorted(res[name(best)])[a.rounds // 2] / base
+            verdict = ("continue (warp specialization / TMA next)" if ratio <= 1.5 else
+                       "continue only if one stage dominates the tally" if ratio <= 2.5 else "STOP the int8 route")
+            rep["decision"] = {"best": name(best), "x_kush4": ratio, "verdict": verdict}
+            print(f"\n# decision bar (set before the run; best variant at {key}): x{ratio:.2f} of kush4 -> {verdict}")
         del c, q, ks
         torch.cuda.empty_cache()
     rep["smi_end"] = smi()
@@ -302,14 +339,14 @@ def main():
     rep["tally"] = {}
     c, q = make_cache(S, N, a.heads, "cuda", dtype)
     stages = ["stage operands", "Q8 rows", "QK", "softmax, P8", "PV", "merge, sync"]
-    for m in [m for m in CORRECT if m in ok and (True, m) in ptx]:
+    for v in [v for v in TALLY if v in ok and (True, v[0]) in ptx]:
         tal = torch.zeros(S * a.heads * 4 * 6, dtype=torch.int64, device="cuda")
-        tc5(kernel(ptx[(True, m)]), c, q, tal)
+        tc5(kernel(ptx[(True, v[0])], v[1]), c, q, tal)
         torch.cuda.synchronize()
         per = tal.view(-1, 4, 6).double().mean(0) / (N // 128)                 # [warp, stage]
-        rep["tally"][m] = per.tolist()
+        rep["tally"][name(v)] = per.tolist()
         tot = per.sum(1)
-        print(f"\n# cycles per 128-token group, {name(m)} (lane 0 of each warp; total w0..w3: "
+        print(f"\n# cycles per 128-token group, {name(v)} (lane 0 of each warp; total w0..w3: "
               f"{', '.join(f'{x:.0f}' for x in tot.tolist())})")
         print("  " + " " * 18 + "".join(f"{'warp ' + str(i):>10s}" for i in range(4)) + "   share(w0)")
         for i, nm in enumerate(stages):
