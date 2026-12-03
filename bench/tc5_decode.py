@@ -1,23 +1,32 @@
-"""Prototype int8 tensor-core decode (Blackwell, sm_100a) for kushkash int4 pages: correctness and a first timing.
+"""Prototype int8 tensor-core decode (Blackwell, sm_100a) for kushkash int4 pages: one B200 session answers
+correctness, speed and where the time goes, for the prototype and for the first fixes.
 
 bench/tc5_decode.mojo runs QK and PV on tcgen05 kind::i8 (Q and the softmax weights rounded to 8 bits, codes exact:
-the numerics of bench/tc_numerics.py mode i8). Restrictions of the prototype: D 128, int4, 4 q heads per kv head,
-context a multiple of 128 tokens, split-K 1, no rotation (the kernels never rotate; callers do).
+bench/tc_numerics.py mode i8). Prototype limits: D 128, int4, 4 q heads per kv head, context % 128 == 0, split-K 1.
 
-Checks, on one cache filled through kushkash's own write path:
-  emu    the same algorithm in PyTorch (fp64), from the page records
-  kush4  kushkash's decode kernel (0.6.3, split-K 1), same q and cache
-Bars (set 2026-12-03, before the first run):
-  kernel vs emu:   relative L2 error <= 3e-3 (output is bf16; everything else should agree to fp32 rounding)
-  kernel vs kush4: relative L2 error <= 2e-2 (the 8-bit rounding of Q and P; tc_numerics measured 6.4e-3 on Qwen3-8B)
-  speed: reported only (this kernel stages pages without TMA and runs QK -> softmax -> PV serially per CTA; the
-         <= 184 us bar applies to the optimized kernel)
+Variants (MODE bits of the kernel):
+  0   base       first prototype (byte loads, byte unpack, byte transpose of V)
+  1   fastk      32-bit loads, 2-op nibble unpack, 32-bit shared stores (V still transposed byte by byte)
+  3   fastk+mnV  1 + V staged token-major as an MN-major operand (transpose bit): no byte transpose
+  7   mnV swap   3 with LBO / SBO swapped in V's descriptor (the other reading of the MN-major layout)
+  +8  -Q8        Q8 rows built for group 0 only (timing probe, output wrong): cost of the Q8 stage
+  +16 -MMA       no MMA issue / wait (timing probe, output wrong): cost of the tensor-core round trips
+Each correct-output variant is first checked in its own process (a bad descriptor can fault the GPU context or
+hang); a variant that fails or hangs is dropped from timing.
 
-  python bench/tc5_decode.py                    # 128 sequences x 4,096 tokens, 8 kv heads (Qwen3-8B), B200 only
+Bars (set 2026-12-03 before this run):
+  correctness, per variant: vs fp64 emulator rel L2 <= 3e-3 and vs kushkash decode <= 2e-2 (3 or 7 may fail: one
+    MN-major reading is wrong by design)
+  speed: reported; kill point for the route: the version with fixes 1-4 of results_2026-12-03_tc5_decode_b200.md
+    must beat 0.6.3 (231.8 us); this run has fixes 1-2
+
+  python bench/tc5_decode.py                    # everything, ~8-10 min incl. builds; writes tc5_report.json
   python bench/tc5_decode.py --check-emu-cpu    # no GPU: emulator vs kushkash's CPU decode (harness self-check)
 """
 import argparse
+import concurrent.futures
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -39,7 +48,7 @@ from std.compile import compile_info
 
 def main():
     comptime T = get_gpu_target["sm_100a"]()
-    print(String(compile_info[tc5_decode[DType.{dt}], emission_kind="asm", target=T]()))
+    print(String(compile_info[tc5_decode[DType.{dt}, {tally}, {mode}], emission_kind="asm", target=T]()))
 """
 
 
@@ -114,19 +123,21 @@ def rel(a, b) -> float:
     return float((a - b).norm() / b.norm())
 
 
-def build(dtype: torch.dtype) -> str:
+def build(dtype: torch.dtype, tally: bool = False, mode: int = 0) -> str:
     dt = str(dtype).split(".")[1]
     src = open(os.path.join(HERE, "tc5_decode.mojo")).read()
-    out = os.path.join(tempfile.gettempdir(), f"tc5_decode_{dt}_{hashlib.sha256(src.encode()).hexdigest()[:12]}.ptx")
+    out = os.path.join(tempfile.gettempdir(), f"tc5_decode_{dt}_{int(tally)}_{mode}_"
+                       f"{hashlib.sha256(src.encode()).hexdigest()[:12]}.ptx")
     if not os.path.exists(out):
         from kushkash._build import mojo_exe
         with tempfile.TemporaryDirectory() as tmp:
             gen = os.path.join(tmp, "gen.mojo")
-            open(gen, "w").write(GEN.format(dt=dt))
+            open(gen, "w").write(GEN.format(dt=dt, tally=tally, mode=mode))
             r = subprocess.run([mojo_exe(), "run", "-I", HERE, gen], cwd=tmp, capture_output=True, text=True)
             if r.returncode:
-                sys.exit("Mojo build failed:\n" + r.stderr[-3000:])
-            open(out, "w").write(r.stdout)
+                raise RuntimeError(f"Mojo build failed (mode {mode}, tally {tally}):\n" + r.stderr[-3000:])
+            open(out + ".tmp", "w").write(r.stdout)
+            os.replace(out + ".tmp", out)
     return out
 
 
@@ -141,12 +152,13 @@ def kernel(ptx: str):
     return Kernel(torch.cuda.current_device(), ptx, m.group(1), types)
 
 
-def tc5(k, c, q):
+def tc5(k, c, q, tally=None):
     out = torch.empty_like(q)
     S, Hq, _ = q.shape
     bs, hs = _byte_strides(c.pool[0])
     k((S, Hq // G, 1), 128, q.data_ptr(), out.data_ptr(), c.pool[0].data_ptr(), bs, hs, c.block_table.data_ptr(),
-      c.seq_lens[0].data_ptr(), c.block_table.stride(0), Hq // G, float(c.scale))
+      c.seq_lens[0].data_ptr(), c.block_table.stride(0), Hq // G, float(c.scale),
+      tally.data_ptr() if tally is not None else 0)
     return out
 
 
@@ -160,13 +172,49 @@ def timed(fn, iters):
     return st.elapsed_time(en) * 1e3 / iters                                     # us
 
 
+NAMES = {0: "base", 1: "fastk", 3: "fastk+mnV", 7: "fastk+mnV swap"}
+CORRECT = [0, 1, 3, 7]
+
+
+def name(m: int) -> str:
+    n = NAMES[m & 7]
+    return n + (" -Q8" if m & 8 else "") + (" -MMA" if m & 16 else "")
+
+
+def smi() -> dict:
+    q = "name,clocks.sm,clocks.max.sm,power.draw,power.limit,power.default_limit,temperature.gpu"
+    try:
+        r = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True,
+                           text=True, timeout=20)
+        v = [x.strip() for x in r.stdout.strip().splitlines()[torch.cuda.current_device()].split(",")]
+        return dict(zip(q.split(","), v))
+    except Exception as e:                                                       # noqa: BLE001
+        return {"error": str(e)}
+
+
+def check_one(mode: int, S: int, N: int, H: int) -> dict:
+    """Correctness of one variant (run in a child process)."""
+    dtype = torch.bfloat16
+    k = kernel(build(dtype, False, mode))
+    c, q = make_cache(S, N, H, "cuda", dtype)
+    got = tc5(k, c, q)
+    torch.cuda.synchronize()
+    emu, ref = emulate(c, q), kush_decode(c, q).float()
+    e1, e2 = rel(got, emu), rel(got, ref)
+    return {"mode": mode, "vs_emu": e1, "vs_kush4": e2, "emu_vs_kush4": rel(emu, ref),
+            "finite": bool(torch.isfinite(got).all()), "pass": bool(e1 <= 3e-3 and e2 <= 2e-2)}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--shape", default="128,4096", help="sequences,tokens (tokens a multiple of 128)")
+    ap.add_argument("--shape2", default="1024,4096", help="second timing shape (full waves); empty to skip")
     ap.add_argument("--heads", type=int, default=8, help="kv heads")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--out", default="tc5_report.json")
     ap.add_argument("--check-emu-cpu", action="store_true")
+    ap.add_argument("--one", type=int, help=argparse.SUPPRESS)
     a = ap.parse_args()
     S, N = (int(x) for x in a.shape.split(","))
     if N % 128:
@@ -176,31 +224,99 @@ def main():
         e, r = emulate(c, q), kush_decode(c, q)
         print(f"emulator vs kushkash CPU decode: relative L2 {rel(e, r):.2e} (8-bit Q / P rounding only)")
         return
+    if a.one is not None:
+        print(json.dumps(check_one(a.one, S, N, a.heads)))
+        return
     cap = torch.cuda.get_device_capability()
     print(f"# tc5_decode: {torch.cuda.get_device_name()} (sm_{cap[0]}{cap[1]}), {S} x {N}, {a.heads} kv heads, G {G}")
     if cap != (10, 0):
         sys.exit("needs a B200 / GB200 (sm_100)")
+    rep = {"gpu": torch.cuda.get_device_name(), "shape": [S, N], "heads": a.heads, "smi_start": smi()}
+    print(f"# nvidia-smi: {rep['smi_start']}")
     dtype = torch.bfloat16
-    k = kernel(build(dtype))
+
+    # 1. build every variant in parallel (Mojo -> PTX), ~1-3 min
+    modes = [0, 1, 3, 7, 8, 16, 11, 19, 15, 23]
+    jobs = [(False, m) for m in modes] + [(True, m) for m in CORRECT]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        futs = {j: ex.submit(build, dtype, j[0], j[1]) for j in jobs}
+    ptx = {}
+    for j, f in futs.items():
+        try:
+            ptx[j] = f.result()
+        except Exception as e:                                                   # noqa: BLE001
+            print(f"build failed: mode {j[1]} tally {j[0]}: {str(e)[-400:]}")
+    print(f"# built {len(ptx)} / {len(jobs)} kernels")
+
+    # 2. correctness, each variant in its own process
+    rep["correct"] = {}
+    for m in CORRECT:
+        if (False, m) not in ptx:
+            continue
+        try:
+            r = subprocess.run([sys.executable, __file__, "--one", str(m), "--shape", a.shape, "--heads",
+                                str(a.heads)], capture_output=True, text=True, timeout=300)
+            line = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
+            res = json.loads(line) if line else {"mode": m, "pass": False, "error": (r.stderr or r.stdout)[-800:]}
+        except subprocess.TimeoutExpired:
+            res = {"mode": m, "pass": False, "error": "timeout (300 s): hang"}
+        rep["correct"][m] = res
+        if "error" in res:
+            print(f"{name(m):16s} ERROR {res['error'][-300:]}")
+        else:
+            print(f"{name(m):16s} vs emu {res['vs_emu']:.2e}  vs kush4 {res['vs_kush4']:.2e}  "
+                  f"{'PASS' if res['pass'] else 'FAIL'}")
+    ok = [m for m in CORRECT if rep["correct"].get(m, {}).get("pass")]
+    best = 3 if 3 in ok else (7 if 7 in ok else (1 if 1 in ok else 0))
+    timing = [m for m in ok] + [m | 8 for m in (0, best) if m in ok] + [m | 16 for m in (0, best) if m in ok]
+    timing = [m for m in dict.fromkeys(timing) if (False, m) in ptx]
+
+    # 3. timing, interleaved rounds, at both shapes
+    rep["timing"] = {}
+    shapes = [(S, N)] + ([tuple(int(x) for x in a.shape2.split(","))] if a.shape2 else [])
+    for (s2, n2) in shapes:
+        c, q = make_cache(s2, n2, a.heads, "cuda", dtype)
+        ks = {m: kernel(ptx[(False, m)]) for m in (timing if (s2, n2) == (S, N) else [0, best])}
+        fns = {"kush4 0.6.3": lambda: kush_decode(c, q)}
+        for m, k in ks.items():
+            fns[name(m)] = (lambda k=k: tc5(k, c, q))
+        for f in fns.values():
+            timed(f, 3)
+        res = {n: [] for n in fns}
+        for _ in range(a.rounds):
+            for n, f in fns.items():
+                res[n].append(timed(f, a.iters))
+        key = f"{s2}x{n2}"
+        rep["timing"][key] = res
+        base = sorted(res["kush4 0.6.3"])[a.rounds // 2]
+        print(f"\n# timing {key} (median of {a.rounds} rounds x {a.iters}; spread = (max - min) / median)")
+        for n, v in res.items():
+            med = sorted(v)[len(v) // 2]
+            print(f"  {n:24s} {med:9.1f} us  x{med / base:5.2f} of kush4  spread {100 * (max(v) - min(v)) / med:4.1f}%")
+        del c, q, ks
+        torch.cuda.empty_cache()
+    rep["smi_end"] = smi()
+    print(f"# nvidia-smi: {rep['smi_end']}")
+
+    # 4. per-warp, per-stage cycles (lane 0 of each warp, clock64), mean over CTAs, per 128-token group
+    rep["tally"] = {}
     c, q = make_cache(S, N, a.heads, "cuda", dtype)
-    got = tc5(k, c, q)
-    torch.cuda.synchronize()
-    emu, ref = emulate(c, q), kush_decode(c, q).float()
-    e1, e2 = rel(got, emu), rel(got, ref)
-    print(f"kernel vs emu:   relative L2 {e1:.2e}  (bar <= 3e-3: {'PASS' if e1 <= 3e-3 else 'FAIL'})")
-    print(f"kernel vs kush4: relative L2 {e2:.2e}  (bar <= 2e-2: {'PASS' if e2 <= 2e-2 else 'FAIL'})")
-    print(f"emu vs kush4:    relative L2 {rel(emu, ref):.2e}")
-    if not torch.isfinite(got).all():
-        print("kernel output has non-finite values")
-    fns = {"kush4 (0.6.3, split-K 1)": lambda: kush_decode(c, q), "tc5 int8 prototype": lambda: tc5(k, c, q)}
-    for f in fns.values():                                                       # warm-up
-        timed(f, 3)
-    res = {n: [] for n in fns}
-    for _ in range(a.rounds):
-        for n, f in fns.items():
-            res[n].append(timed(f, a.iters))
-    for n, v in res.items():
-        print(f"{n:26s} {sorted(v)[len(v) // 2]:8.1f} us  (rounds: {', '.join(f'{x:.1f}' for x in v)})")
+    stages = ["stage operands", "Q8 rows", "QK", "softmax, P8", "PV", "merge, sync"]
+    for m in [m for m in CORRECT if m in ok and (True, m) in ptx]:
+        tal = torch.zeros(S * a.heads * 4 * 6, dtype=torch.int64, device="cuda")
+        tc5(kernel(ptx[(True, m)]), c, q, tal)
+        torch.cuda.synchronize()
+        per = tal.view(-1, 4, 6).double().mean(0) / (N // 128)                 # [warp, stage]
+        rep["tally"][m] = per.tolist()
+        tot = per.sum(1)
+        print(f"\n# cycles per 128-token group, {name(m)} (lane 0 of each warp; total w0..w3: "
+              f"{', '.join(f'{x:.0f}' for x in tot.tolist())})")
+        print("  " + " " * 18 + "".join(f"{'warp ' + str(i):>10s}" for i in range(4)) + "   share(w0)")
+        for i, nm in enumerate(stages):
+            print(f"  {nm:18s}" + "".join(f"{x:10.0f}" for x in per[:, i].tolist())
+                  + f"   {100 * per[0, i] / tot[0]:5.1f}%")
+    json.dump(rep, open(a.out, "w"), indent=1, default=str)
+    print(f"\n# report: {a.out} (send this file)")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from max.gpu.primitives import warp
 
 comptime I8P = Pointer[Int8, MutAnyOrigin]
 comptime I32P = Pointer[Int32, MutAnyOrigin]
+comptime I64P = Pointer[Int64, MutAnyOrigin]
 comptime D = 128
 comptime G = 4
 comptime P = 32
@@ -42,12 +43,36 @@ def _pos(r: Int, k: Int) -> Int:
 
 
 @always_inline
-def _desc(addr: UInt32) -> UInt64:
+def _pos_mn(m: Int, k: Int) -> Int:
+    """MN-major canonical no-swizzle (8-bit): 16 bytes along M contiguous, 8 K rows of 16 B, K groups 128 B apart,
+    M groups 2048 B apart (the reading MODE bit 2 tests; bit 4 swaps LBO / SBO in the descriptor)."""
+    return (m // 16) * 2048 + (k // 8) * 128 + (k % 8) * 16 + m % 16
+
+
+@always_inline
+def _descx(addr: UInt32, lbo: Int, sbo: Int) -> UInt64:
     var d = UInt64((addr >> 4) & 0x3FFF)
-    d |= UInt64(128 >> 4) << 16
-    d |= UInt64(1024 >> 4) << 32
+    d |= UInt64((lbo >> 4) & 0x3FFF) << 16
+    d |= UInt64((sbo >> 4) & 0x3FFF) << 32
     d |= UInt64(1) << 46
     return d
+
+
+@always_inline
+def _desc(addr: UInt32) -> UInt64:
+    return _descx(addr, 128, 1024)
+
+
+@always_inline
+def _s8lo(w: UInt32) -> UInt32:
+    """Low nibbles of 4 bytes -> 4 sign-extended s8 bytes: nibble ^ 8 = code + 8 (0..15), + 0x78 (no carry),
+    ^ 0x80 = code mod 256."""
+    return (((w & 0x0F0F0F0F) ^ 0x08080808) + 0x78787878) ^ 0x80808080
+
+
+@always_inline
+def _s8hi(w: UInt32) -> UInt32:
+    return _s8lo(w >> 4)
 
 
 @always_inline
@@ -64,13 +89,14 @@ def _sync():
 
 
 @always_inline
-def _mma4(tmem: UInt32, a0: UInt32, b0: UInt32, idesc: UInt32):
-    """Four K = 32 MMAs over K = 128 (one thread)."""
+def _mma4(tmem: UInt32, a0: UInt32, b0: UInt32, idesc: UInt32, a_lbo: Int = 128, a_sbo: Int = 1024,
+          a_step: Int = 256):
+    """Four K = 32 MMAs over K = 128 (one thread). B is K-major (LBO 128, SBO 1024, 256 B per K step)."""
     for kk in range(4):
         inlined_assembly[
             "{ .reg .pred p; setp.ne.b32 p, $4, 0; tcgen05.mma.cta_group::1.kind::i8 [$0], $1, $2, $3, p; }",
             NoneType, constraints="r,l,l,r,r", has_side_effect=True,
-        ](tmem, _desc(a0 + UInt32(kk * 256)), _desc(b0 + UInt32(kk * 256)), idesc, UInt32(kk))
+        ](tmem, _descx(a0 + UInt32(kk * a_step), a_lbo, a_sbo), _desc(b0 + UInt32(kk * 256)), idesc, UInt32(kk))
 
 
 @always_inline
@@ -113,15 +139,33 @@ def _wsum(x: Float32) -> Float32:
 
 
 @always_inline
+def _clk() -> Int64:
+    return Int64(inlined_assembly["mov.u64 $0, %clock64;", UInt64, constraints="=l", has_side_effect=True]())
+
+
+@always_inline
 def _code(b: Int8, hi: Bool) -> Int8:
     return (b >> 4) if hi else ((b << 4) >> 4)
 
 
-def tc5_decode[IN: DType](
+def tc5_decode[IN: DType, TALLY: Bool = False, MODE: Int = 0](
     q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
     cache: I8P, block_stride: Int32, head_stride: Int32,
-    block_table: I32P, seq_lens: I32P, max_pages: Int32, hkv: Int32, sm: Float32,
+    block_table: I32P, seq_lens: I32P, max_pages: Int32, hkv: Int32, sm: Float32, tally: I64P,
 ):
+    """TALLY: lane 0 of each warp adds clock64 cycles per stage (0 stage operands, 1 Q8 rows, 2 QK, 3 softmax /
+    P8, 4 PV, 5 merge incl. the closing barrier) over all groups into tally[((s * Hkv + h) * 4 + warp) * 6 + stage].
+    MODE bits: 1 FASTK word loads + 2-op nibble unpack, word stores; 2 MNV: V staged token-major as an MN-major A
+    operand (transpose bit), word stores, no byte transpose; 4 with 2: LBO / SBO swapped in V's descriptor (the
+    other reading); 8 ISO_Q8: Q8 rows built once (group 0) and reused: timing only, output wrong; 16 ISO_MMA: no
+    MMA issue / wait: timing only, output wrong."""
+    comptime FASTK = (MODE & 1) != 0
+    comptime MNV = (MODE & 2) != 0
+    comptime MNSWAP = (MODE & 4) != 0
+    comptime ISOQ8 = (MODE & 8) != 0
+    comptime ISOMMA = (MODE & 16) != 0
+    comptime assert not MNV or FASTK, "MNV needs FASTK"
+    comptime assert not MNSWAP or MNV, "MNSWAP needs MNV"
     var ak = stack_allocation[128 * 128, Int8, address_space=AddressSpace.SHARED, alignment=128]()
     var av = stack_allocation[128 * 128, Int8, address_space=AddressSpace.SHARED, alignment=128]()
     var bq = stack_allocation[16 * 128, Int8, address_space=AddressSpace.SHARED, alignment=128]()
@@ -167,59 +211,104 @@ def tc5_decode[IN: DType](
         L[unsafe_offset=g] = 0
         acc[unsafe_offset=g] = 0
 
+    var cyc = stack_allocation[6, Int64]()
+    comptime for i in range(6):
+        cyc[unsafe_offset=i] = 0
+    var c0 = Int64(0)
     for g4 in range(n_tok // 128):
+        comptime if TALLY:
+            c0 = _clk()
         # ---- stage operands: thread t = token t of the group (page w, row lane) and dim t
         var blk = Int(bt[unsafe_offset=g4 * 4 + w])
         var rec = cache.unsafe_offset(blk * Int(block_stride) + h * Int(head_stride))
         var krow = rec.unsafe_offset(lane * DC)
         var vrow = rec.unsafe_offset(OFF_VQ + lane * DC)
-        for j in range(DC):
-            var kb_ = krow[unsafe_offset=j]
-            var vb_ = vrow[unsafe_offset=j]
-            ak[unsafe_offset=_pos(t, j)] = _code(kb_, False)
-            ak[unsafe_offset=_pos(t, j + 64)] = _code(kb_, True)
-            av[unsafe_offset=_pos(j, t)] = _code(vb_, False)
-            av[unsafe_offset=_pos(j + 64, t)] = _code(vb_, True)
+        comptime if FASTK:
+            var kw = krow.unsafe_bitcast[UInt32]()
+            var vw = vrow.unsafe_bitcast[UInt32]()
+            var akw = ak.bitcast[UInt32]()
+            var avw = av.bitcast[UInt32]()
+            comptime for i in range(16):
+                var a = kw[unsafe_offset=i]
+                akw[unsafe_offset=_pos(t, 4 * i) // 4] = _s8lo(a)
+                akw[unsafe_offset=_pos(t, 64 + 4 * i) // 4] = _s8hi(a)
+                var b = vw[unsafe_offset=i]
+                comptime if MNV:
+                    avw[unsafe_offset=_pos_mn(4 * i, t) // 4] = _s8lo(b)
+                    avw[unsafe_offset=_pos_mn(64 + 4 * i, t) // 4] = _s8hi(b)
+                else:
+                    var lo = _s8lo(b)
+                    var hi = _s8hi(b)
+                    comptime for k in range(4):
+                        av[unsafe_offset=_pos(4 * i + k, t)] = (lo >> UInt32(8 * k)).cast[DType.uint8]().cast[
+                            DType.int8]()
+                        av[unsafe_offset=_pos(64 + 4 * i + k, t)] = (hi >> UInt32(8 * k)).cast[DType.uint8]().cast[
+                            DType.int8]()
+        else:
+            for j in range(DC):
+                var kb_ = krow[unsafe_offset=j]
+                var vb_ = vrow[unsafe_offset=j]
+                ak[unsafe_offset=_pos(t, j)] = _code(kb_, False)
+                ak[unsafe_offset=_pos(t, j + 64)] = _code(kb_, True)
+                av[unsafe_offset=_pos(j, t)] = _code(vb_, False)
+                av[unsafe_offset=_pos(j + 64, t)] = _code(vb_, True)
+        comptime if TALLY:
+            var c1 = _clk()
+            cyc[unsafe_offset=0] += c1 - c0
+            c0 = c1
         # Q8 rows (page p, head g): this thread holds dim t of all 16 rows
-        var x = stack_allocation[16, Float32]()
-        var xb = stack_allocation[16, Float32]()
-        for p in range(4):
-            var prec = cache.unsafe_offset(Int(bt[unsafe_offset=g4 * 4 + p]) * Int(block_stride) + h * Int(head_stride))
-            var ks = Float32(prec.unsafe_offset(OFF_KS).unsafe_bitcast[Float16]()[unsafe_offset=t])
-            var kb = Float32(prec.unsafe_offset(OFF_KB).unsafe_bitcast[Float16]()[unsafe_offset=t])
-            comptime for g in range(G):
-                x[unsafe_offset=p * 4 + g] = qd[unsafe_offset=g] * ks
-                xb[unsafe_offset=p * 4 + g] = qd[unsafe_offset=g] * kb
-        for n in range(16):                          # row absmax and bias dot, across the 128 threads
-            var am = _wmax(abs(x[unsafe_offset=n]))
-            var bs = _wsum(xb[unsafe_offset=n])
-            if lane == 0:
-                red[unsafe_offset=w * 32 + n] = am
-                red[unsafe_offset=w * 32 + 16 + n] = bs
-        barrier()
-        if t < 16:
-            var am = max(max(red[unsafe_offset=t], red[unsafe_offset=32 + t]),
-                         max(red[unsafe_offset=64 + t], red[unsafe_offset=96 + t]))
-            var bs = (red[unsafe_offset=16 + t] + red[unsafe_offset=48 + t]) + (
-                red[unsafe_offset=80 + t] + red[unsafe_offset=112 + t])
-            qsc[unsafe_offset=t] = max(am, Float32(1e-30)) / 127
-            qsc[unsafe_offset=16 + t] = bs
-        barrier()
-        for n in range(16):
-            var c = round(x[unsafe_offset=n] / qsc[unsafe_offset=n])
-            bq[unsafe_offset=_pos(n, t)] = Int8(Int(max(min(c, Float32(127)), Float32(-127))))
+        var do_q8 = True
+        comptime if ISOQ8:
+            do_q8 = g4 == 0                          # timing probe: Q8 rows from group 0 only
+        if do_q8:
+            var x = stack_allocation[16, Float32]()
+            var xb = stack_allocation[16, Float32]()
+            for p in range(4):
+                var prec = cache.unsafe_offset(Int(bt[unsafe_offset=g4 * 4 + p]) * Int(block_stride) + h * Int(head_stride))
+                var ks = Float32(prec.unsafe_offset(OFF_KS).unsafe_bitcast[Float16]()[unsafe_offset=t])
+                var kb = Float32(prec.unsafe_offset(OFF_KB).unsafe_bitcast[Float16]()[unsafe_offset=t])
+                comptime for g in range(G):
+                    x[unsafe_offset=p * 4 + g] = qd[unsafe_offset=g] * ks
+                    xb[unsafe_offset=p * 4 + g] = qd[unsafe_offset=g] * kb
+            for n in range(16):                          # row absmax and bias dot, across the 128 threads
+                var am = _wmax(abs(x[unsafe_offset=n]))
+                var bs = _wsum(xb[unsafe_offset=n])
+                if lane == 0:
+                    red[unsafe_offset=w * 32 + n] = am
+                    red[unsafe_offset=w * 32 + 16 + n] = bs
+            barrier()
+            if t < 16:
+                var am = max(max(red[unsafe_offset=t], red[unsafe_offset=32 + t]),
+                             max(red[unsafe_offset=64 + t], red[unsafe_offset=96 + t]))
+                var bs = (red[unsafe_offset=16 + t] + red[unsafe_offset=48 + t]) + (
+                    red[unsafe_offset=80 + t] + red[unsafe_offset=112 + t])
+                qsc[unsafe_offset=t] = max(am, Float32(1e-30)) / 127
+                qsc[unsafe_offset=16 + t] = bs
+            barrier()
+            for n in range(16):
+                var c = round(x[unsafe_offset=n] / qsc[unsafe_offset=n])
+                bq[unsafe_offset=_pos(n, t)] = Int8(Int(max(min(c, Float32(127)), Float32(-127))))
         _asm0["fence.proxy.async.shared::cta;"]()
         _sync()
 
+        comptime if TALLY:
+            var c1 = _clk()
+            cyc[unsafe_offset=1] += c1 - c0
+            c0 = c1
         # ---- QK on the tensor cores
-        if t == 0:
-            _mma4(tmem, UInt32(Int(ak)), UInt32(Int(bq)), IDESC_QK)
-            inlined_assembly["tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];",
-                             NoneType, constraints="r", has_side_effect=True](mbar_addr)
-        _wait(mbar_addr, parity)
-        parity ^= 1
+        comptime if not ISOMMA:
+            if t == 0:
+                _mma4(tmem, UInt32(Int(ak)), UInt32(Int(bq)), IDESC_QK)
+                inlined_assembly["tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];",
+                                 NoneType, constraints="r", has_side_effect=True](mbar_addr)
+            _wait(mbar_addr, parity)
+            parity ^= 1
         _asm0["tcgen05.fence::after_thread_sync;"]()
 
+        comptime if TALLY:
+            var c1 = _clk()
+            cyc[unsafe_offset=2] += c1 - c0
+            c0 = c1
         # ---- softmax per (page w, head g); this thread = token t (row t of S, lane quarter w)
         var row = tmem + (UInt32(32 * w) << 16)
         var sc = stack_allocation[G, Int32]()
@@ -253,15 +342,29 @@ def tc5_decode[IN: DType](
         _asm0["fence.proxy.async.shared::cta;"]()
         _sync()
 
+        comptime if TALLY:
+            var c1 = _clk()
+            cyc[unsafe_offset=3] += c1 - c0
+            c0 = c1
         # ---- PV on the tensor cores
-        if t == 0:
-            _mma4(tmem + 16, UInt32(Int(av)), UInt32(Int(bp)), IDESC_PV)
-            inlined_assembly["tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];",
-                             NoneType, constraints="r", has_side_effect=True](mbar_addr)
-        _wait(mbar_addr, parity)
-        parity ^= 1
+        comptime if not ISOMMA:
+            if t == 0:
+                comptime if MNV:                         # A = V token-major = MN-major (transpose bit 15)
+                    comptime lbo = 2048 if MNSWAP else 128
+                    comptime sbo = 128 if MNSWAP else 2048
+                    _mma4(tmem + 16, UInt32(Int(av)), UInt32(Int(bp)), IDESC_PV | UInt32(1 << 15), lbo, sbo, 512)
+                else:
+                    _mma4(tmem + 16, UInt32(Int(av)), UInt32(Int(bp)), IDESC_PV)
+                inlined_assembly["tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];",
+                                 NoneType, constraints="r", has_side_effect=True](mbar_addr)
+            _wait(mbar_addr, parity)
+            parity ^= 1
         _asm0["tcgen05.fence::after_thread_sync;"]()
 
+        comptime if TALLY:
+            var c1 = _clk()
+            cyc[unsafe_offset=4] += c1 - c0
+            c0 = c1
         # ---- merge the 4 pages into the running output (thread t = output dim t)
         var orow = tmem + (UInt32(32 * w) << 16) + 16
         var oi = stack_allocation[16, Int32]()
@@ -280,11 +383,17 @@ def tc5_decode[IN: DType](
                 L[unsafe_offset=g] = L[unsafe_offset=g] * a + st[unsafe_offset=16 + n] * b
                 M[unsafe_offset=g] = mn
         _sync()                                      # S / O / shared operands are rewritten by the next group
+        comptime if TALLY:
+            cyc[unsafe_offset=5] += _clk() - c0
 
     comptime for g in range(G):
         var l = L[unsafe_offset=g]
         var v = acc[unsafe_offset=g] / l if l > 0 else Float32(0)
         o_ptr[unsafe_offset=((s * H + h) * G + g) * D + t] = v.cast[IN]()
+    comptime if TALLY:
+        if lane == 0:
+            comptime for i in range(6):
+                tally[unsafe_offset=((s * H + h) * 4 + w) * 6 + i] = cyc[unsafe_offset=i]
     _sync()
     if t < 32:
         inlined_assembly["tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, 32;", NoneType, constraints="r",
