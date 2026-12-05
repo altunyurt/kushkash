@@ -121,6 +121,9 @@ def config_check(cfg: dict) -> dict:
         refused.append("chunked attention")
     if c.get("num_kv_shared_layers"):
         refused.append("cross-layer KV sharing")
+    indexer = sorted(k for k in c if k.startswith(("indexer_", "index_")) and c.get(k))
+    if indexer:                       # attention reads only indexer-selected tokens (Qwen4 QSA, DeepSeek-V3.2 DSA):
+        refused.append(f"sparse attention ({indexer[0]})")   # kushkash's decode is dense: it would attend to all
     if c.get("dual_chunk_attention_config"):
         notes.append("dual_chunk_attention_config dropped (plain RoPE)")
     if cfg.get("quantization_config"):

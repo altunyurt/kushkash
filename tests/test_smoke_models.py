@@ -45,6 +45,16 @@ def test_config_check():
     assert sm.config_check({**mistral, "sliding_window": None})["refused"] == []
     phi35 = {"model_type": "phi3", "num_attention_heads": 32, "num_key_value_heads": 32, "hidden_size": 3072}
     assert sm.config_check(phi35)["refused"] == ["head size 96"]
+    # sparse attention: QSA layers are labelled full_attention; the indexer fields give it away (Qwen4-35B-A3B)
+    qwen4 = {"model_type": "qwen4_moe", "text_config": {
+        "model_type": "qwen4_moe_text", "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "hidden_size": 2048, "layer_types": ["linear_attention"] * 3 + ["full_attention"], "indexer_budget": 2048,
+        "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1, "indexer_n_heads": 4}}
+    c = sm.config_check(qwen4)
+    assert c["refused"] == ["sparse attention (indexer_budget)"] and not any("hybrid" in n for n in c["notes"])
+    assert sm.predicted(c).startswith("refused: sparse attention")
+    dsv32 = {**QWEN, "model_type": "deepseek_v32", "index_topk": 2048, "index_n_heads": 64}
+    assert "sparse attention (index_n_heads)" in sm.config_check(dsv32)["refused"]
 
 
 def _run(d, kv, ppl, ids, passkey=True, tokens=1000):
