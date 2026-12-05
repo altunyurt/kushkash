@@ -339,7 +339,8 @@ def report(d: str, B: int = 10000, base_kv: str = "auto") -> str:
                 sorted(k for k in rows if k not in KV_DEFAULT and k not in off)
         pw = bm.get("ppl_windows")
         ppl_desc = "ppl off" if pw == 0 else f"ppl {pw if pw is not None else '?'} x {bm.get('win')} tokens"
-        lines += [f"## {model}", f"vLLM {bm.get('vllm')}, weights {bm.get('quantization') or 'checkpoint dtype'}, "
+        engine = bm.get("engine") or f"vLLM {bm.get('vllm')}"          # SGLang rows (sglang_quality.py) name theirs
+        lines += [f"## {model}", f"{engine}, weights {bm.get('quantization') or 'checkpoint dtype'}, "
                   + ppl_desc
                   + {"test": "", "pg19": " (PG-19 test books)"}.get(bm.get("split", "test"), f" ({bm.get('split')} split)") +
                   f", GSM8K n={bm.get('gsm8k_n')}, bootstrap B={B}", "",

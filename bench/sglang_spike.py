@@ -37,17 +37,22 @@ from transformers import AutoTokenizer
 kw = dict(model_path=a["model"], mem_fraction_static=a["mem"], max_running_requests=a["max_reqs"], page_size=32,
           disable_cuda_graph=a["eager"], random_seed=0, context_length=a["ctx"], log_level="warning",
           stream_interval=a["stream_interval"])
-if a["kind"] != "default":
+KUSH = a["kind"].startswith("kush")
+if KUSH:
     os.environ["KUSHKASH_BITS"] = a["kind"][4:]
     kw["attention_backend"] = "kushkash"
+elif a["kind"] in ("fp8", "nvfp4"):                   # SGLang's own quantized caches; backends are SGLang's choice
+    kw["kv_cache_dtype"] = {"fp8": "fp8_e4m3", "nvfp4": "nvfp4"}[a["kind"]]
 elif a["baseline_backend"]:
     kw["attention_backend"] = a["baseline_backend"]
 eng = sgl.Engine(**kw)
 info = eng.get_server_info()
 res = {"kind": a["kind"], "kv_tokens": info.get("max_total_num_tokens"),
        "attention_backend": info.get("attention_backend"), "page_size": info.get("page_size"),
-       "max_running_requests": info.get("max_running_requests")}
-if a["kind"] != "default":                        # Hadamard rotation in the cache (auto = on for 4-bit)
+       "max_running_requests": info.get("max_running_requests"),
+       "sglang": {k: info.get(k) for k in ("kv_cache_dtype", "prefill_attention_backend", "decode_attention_backend",
+                                           "prefill_kv_cache_dequant_dtype", "cuda_graph_max_bs", "version")}}
+if KUSH:                                           # Hadamard rotation in the cache (auto = on for 4-bit)
     from kushkash._ops import rotation_enabled
     res["rotate"] = rotation_enabled(int(a["kind"][4:]))
 tok = AutoTokenizer.from_pretrained(a["model"])
@@ -77,6 +82,18 @@ spt = {"max_new_tokens": a["tp_out"], "temperature": 0, "ignore_eos": True}
 W = a["window"]
 done = []                                            # (finish time, output tokens) per finished request
 ticks = []                                           # (time, new output tokens) per streamed chunk
+clocks = []                                          # (time, SM MHz, W) sampled while serving
+
+def sample_clock():
+    import subprocess
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=clocks.sm,power.draw", "--format=csv,noheader,nounits",
+                            "-i", os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]],
+                           capture_output=True, text=True, timeout=10)
+        mhz, w = (float(x) for x in r.stdout.split(",")[:2])
+        clocks.append((time.perf_counter(), mhz, w))
+    except Exception:
+        pass
 
 async def one(p):
     last = 0
@@ -90,8 +107,12 @@ async def one(p):
 
 async def serve():
     tasks = [asyncio.ensure_future(one(p)) for p in tp]
+    last_clock = 0.0
     while not all(t.done() for t in tasks):
         await asyncio.sleep(0.5)
+        if time.perf_counter() - last_clock > 10:
+            await asyncio.to_thread(sample_clock)
+            last_clock = time.perf_counter()
         if W and done and time.perf_counter() > done[0][0] + W:
             break
     pending = sum(not t.done() for t in tasks)
@@ -103,6 +124,9 @@ t0 = time.perf_counter()
 pending = eng.loop.run_until_complete(serve())
 if W:
     first = done[0][0]
+    inw = sorted(c for t, c, _ in clocks if first < t <= first + W)
+    res["sm_mhz_median"] = inw[len(inw) // 2] if inw else None
+    res["power_w_median"] = sorted(w for t, _, w in clocks if first < t <= first + W)[len(inw) // 2] if inw else None
     inside = [n for t, n in ticks if first < t <= first + W]
     # the window is the denominator whenever work was still pending when it closed
     span = W if pending else (max(t for t, _ in ticks) - first if ticks else 0)
@@ -120,7 +144,22 @@ print("RESULT " + json.dumps(res))
 '''
 
 
+def gpu_state() -> dict:
+    """Power limit vs default and max SM clock (nvidia-smi; {} if unavailable)."""
+    q = "power.limit,power.default_limit,clocks.max.sm"
+    try:
+        r = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits",
+                            "-i", os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]],
+                           capture_output=True, text=True, timeout=30)
+        return dict(zip(q.split(","), (float(x) for x in r.stdout.split(","))))
+    except Exception:
+        return {}
+
+
 def run(args, kind):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from vllm_compare import wait_gpu_free
+    wait_gpu_free()                          # KV capacity is sized from free memory: let the previous engine exit
     cfg = dict(model=args.model, kind=kind, mem=args.mem, max_reqs=args.max_reqs, ctx=args.ctx, tp_n=args.tp_n,
                tp_len=args.tp_len, tp_out=args.tp_out, baseline_backend=args.baseline_backend, eager=args.eager,
                pf_n=args.pf_n, pf_len=args.pf_len, window=args.window, stream_interval=args.stream_interval)
@@ -136,7 +175,36 @@ def run(args, kind):
     if not line:
         print(p.stderr[-5000:], file=sys.stderr)
         return {"kind": kind, "error": (p.stderr.strip().splitlines() or ["?"])[-1]}
-    return json.loads(line[7:])
+    r = json.loads(line[7:])
+    r["gpu"] = gpu_state()
+    return r
+
+
+def verdict(rows) -> list[str]:
+    """Validity checks and the kush4-vs-nvfp4 decision bar (fixed before the 2026-12-05 run)."""
+    ok = [r for r in rows if "error" not in r and r.get("tp_s")]
+    out = []
+    for r in ok:
+        g, mhz = r.get("gpu", {}), r.get("sm_mhz_median")
+        full = r.get("tp_pending", 0) >= (r.get("max_running_requests") or 0)
+        clk = mhz is not None and g.get("clocks.max.sm") and mhz >= 0.9 * g["clocks.max.sm"]
+        pw = g.get("power.limit") is not None and g.get("power.limit") == g.get("power.default_limit")
+        out.append(f"- {r['kind']}: queue full at window end {'yes' if full else 'NO'} "
+                   f"(pending {r.get('tp_pending')} vs max_running_requests {r.get('max_running_requests')}); "
+                   f"SM {mhz} / max {g.get('clocks.max.sm')} MHz {'ok' if clk else 'LOW or unknown'}; "
+                   f"power limit {'default' if pw else 'NOT default or unknown'}")
+    mhz = [r["sm_mhz_median"] for r in ok if r.get("sm_mhz_median")]
+    if len(mhz) > 1:
+        spread = (max(mhz) - min(mhz)) / max(mhz)
+        out.append(f"- SM clock spread across configs {100 * spread:.1f}% ({'ok' if spread <= 0.03 else 'OVER 3%'})")
+    by = {r["kind"]: r for r in ok}
+    if "kush4" in by and "nvfp4" in by:
+        k, n = by["kush4"], by["nvfp4"]
+        x = (k["tp_out_tokens"] / k["tp_s"]) / (n["tp_out_tokens"] / n["tp_s"])
+        cap = k["kv_tokens"] / n["kv_tokens"] if k["kv_tokens"] and n["kv_tokens"] else float("nan")
+        call = "kush4 faster" if x >= 1.05 else "nvfp4 faster" if x <= 0.95 else "tie (within 5%)"
+        out.append(f"- **kush4 / nvfp4 out tok/s = {x:.3f} -> {call}**; KV tokens kush4 / nvfp4 = {cap:.3f}")
+    return out
 
 
 def summarize(rows):
@@ -165,6 +233,7 @@ def summarize(rows):
         mode = {"window_tokens": f"output tokens streamed over {r0['tp_s']:.0f} s from the first completion",
                 "window": f"tokens of requests completed within {r0['tp_s']:.0f} s from the first completion"
                 }.get(r0.get("tp_mode"), "total output / time to the last completion")
+        print("\n" + "\n".join(verdict(rows)))
         print(f"\npage_size {r0['page_size']}, max_running_requests {r0['max_running_requests']}; passkey prompts "
               f"~{r0['prompt_tokens']:,} tokens; out tok/s: {mode}.")
 
@@ -172,7 +241,8 @@ def summarize(rows):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
-    ap.add_argument("--kinds", default="default,kush4,kush8")
+    ap.add_argument("--kinds", default="default,kush4,kush8",
+                    help="default, kush4, kush8, fp8 (fp8_e4m3 cache), nvfp4 (Blackwell SM100 / SM120)")
     ap.add_argument("--baseline-backend", default="", help="SGLang backend for 'default' (empty: SGLang's choice)")
     ap.add_argument("--mem", type=float, default=0.7, help="mem_fraction_static, same for every configuration")
     ap.add_argument("--max-reqs", type=int, default=256)
