@@ -105,6 +105,7 @@ def setup(S: int, N: int, hkv: int, G: int, D: int, dtype: str):
     import torch
     import kushkash as kk
     from kushkash.cache import rotate
+    dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype     # the CLI passes "float16" / "bfloat16"
     c = kk.KushCache(1, hkv, hkv * G, D, batch_size=S, bits=4, device="cuda", dtype=dtype, max_length=N + 1)
     chunk = max(1, 2 ** 28 // (S * hkv * D * 4))
     torch.manual_seed(0)

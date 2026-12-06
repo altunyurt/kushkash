@@ -53,3 +53,22 @@ def test_verdict_bar():
     noisy = _res({"a": {"default": 100, "x": 80}})
     noisy["a"]["x"]["spread"] = 0.05
     assert dv.verdict(256, noisy)[0].startswith("INVALID")
+
+
+def test_setup_converts_cli_dtype(monkeypatch):
+    """The CLI's dtype string must reach KushCache as a torch dtype (A100 run 2026-12-06: every check failed)."""
+    import types
+    import torch
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_cache(*a, **k):
+        seen["dtype"] = k["dtype"]
+        raise Stop
+    monkeypatch.setitem(sys.modules, "kushkash", types.SimpleNamespace(KushCache=fake_cache))
+    monkeypatch.setitem(sys.modules, "kushkash.cache", types.SimpleNamespace(rotate=None))
+    with pytest.raises(Stop):
+        dv.setup(1, 32, 1, 4, 128, "bfloat16")
+    assert seen["dtype"] is torch.bfloat16
