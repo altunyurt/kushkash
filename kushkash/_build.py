@@ -121,12 +121,13 @@ class GpuConfig:
     def tensor_cores(self) -> bool:
         return _sm(self.arch) >= 80 and self.head_dim % 128 == 0 and self.group <= 8
 
-    def decode_smem(self, nw: int) -> int:
-        """Static shared memory (bytes) of the decode kernel at nw warps; mirrors the stack_allocations in gpu.mojo."""
+    def decode_smem(self, nw: int, stage: bool | None = None) -> int:
+        """Static shared memory (bytes) of the decode kernel at nw warps; mirrors the stack_allocations in gpu.mojo.
+        stage: the int4 scale staging buffer (kush_decode_tc's ST parameter); None = the default (on for int4)."""
         D, G = self.head_dim, self.group
         if self.tensor_cores:
             smem = G * D * 6 + nw * PAGE * (D + 8) * 2 + G * PAGE * 4 + 2 * nw * G * 4   # q fp32 + fp16
-            if self.bits == 4:                       # cp.async scale staging: two slots of 4*D + 4*PAGE per warp,
+            if self.bits == 4 and stage is not False:   # cp.async scale staging: two slots of 4*D + 4*PAGE per warp,
                 smem = -(-smem // 16) * 16 + nw * 2 * (4 * D + 4 * PAGE)   # allocated last, 16-byte aligned
             return smem
         dc = D if self.bits == 8 else D // 2

@@ -631,7 +631,7 @@ def _issue_scales[D: Int, BITS: Int](rec: I8P, dst: Pointer[Int8, MutUntrackedOr
     async_copy_commit_group()
 
 
-def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0](
+def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0, PF: Int = -1, ST: Int = -1](
     q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
     cache: I8P, block_stride: Int32, head_stride: Int32,
     tail_k: Pointer[Scalar[IN], MutAnyOrigin], tail_idx: I32P,
@@ -666,12 +666,14 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0]
     comptime HT = D // 32
     comptime VS = D + 8                           # padded fp16 row stride: conflict-free ldmatrix
     comptime HALF = 1 << (BITS - 1)
-    comptime PREFETCH = BITS == 4
+    # PF / ST: -1 = default (int4: both on), 0 = off, 1 = on (int4 only). Independent switches: at D 256 the
+    # prefetch registers (kn / vn) push the kernel past 255 registers, and the staging buffer past 48 KB at NW 2.
+    comptime PREFETCH = BITS == 4 and PF != 0
     # int4: the next page's scale block (k scale / bias, v scale / bias) is copied into this warp's shared slot with
     # cp.async while the current page computes. Read on demand from global memory, those values held ~31% of the
     # warp-stall samples (ncu, A100) and cost ~15% of the kernel's time (bench/decode_probe.py: 505 -> 430 us).
     # MODE 15 (probe) is the kernel without it; other probe MODEs keep the on-demand path they were built to vary.
-    comptime STG = PREFETCH and (MODE == 0 or MODE == 21)
+    comptime STG = BITS == 4 and ST != 0 and (MODE == 0 or MODE == 21)
     comptime CL = MODE == 20 or MODE == 21             # probe: per-stage SM cycle tallies (see the end of the kernel)
     comptime STAGE = P * VS
     comptime TA = 4 * size_of[Scalar[IN]]()          # alignment of a 4-wide tail load
