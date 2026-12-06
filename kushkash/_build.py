@@ -121,13 +121,23 @@ class GpuConfig:
     def tensor_cores(self) -> bool:
         return _sm(self.arch) >= 80 and self.head_dim % 128 == 0 and self.group <= 8
 
+    @property
+    def wide_int4(self) -> bool:
+        """int4, tensor-core kernel, head_dim >= 256: built without the code prefetch and the scale staging (PF 0,
+        ST 0). With them the kernel needs > 255 registers and spills (248 B local memory per thread); without them it
+        ran in 0.57-0.60x the time (A100, bench/decode_variants.py, D 256 G 4 and G 8, 2026-12-06)."""
+        return self.tensor_cores and self.bits == 4 and self.head_dim >= 256
+
     def decode_smem(self, nw: int, stage: bool | None = None) -> int:
         """Static shared memory (bytes) of the decode kernel at nw warps; mirrors the stack_allocations in gpu.mojo.
-        stage: the int4 scale staging buffer (kush_decode_tc's ST parameter); None = the default (on for int4)."""
+        stage: the int4 scale staging buffer (kush_decode_tc's ST parameter); None = what the build uses (on for
+        int4 below head_dim 256)."""
         D, G = self.head_dim, self.group
+        if stage is None:
+            stage = not self.wide_int4
         if self.tensor_cores:
             smem = G * D * 6 + nw * PAGE * (D + 8) * 2 + G * PAGE * 4 + 2 * nw * G * 4   # q fp32 + fp16
-            if self.bits == 4 and stage is not False:   # cp.async scale staging: two slots of 4*D + 4*PAGE per warp,
+            if self.bits == 4 and stage:             # cp.async scale staging: two slots of 4*D + 4*PAGE per warp,
                 smem = -(-smem // 16) * 16 + nw * 2 * (4 * D + 4 * PAGE)   # allocated last, 16-byte aligned
             return smem
         dc = D if self.bits == 8 else D // 2
@@ -138,7 +148,8 @@ class GpuConfig:
     def warps(self) -> int:
         """Warps per decode block: the most (<= 4) whose static shared memory fits."""
         D, G = self.head_dim, self.group
-        for nw in (4, 2, 1):
+        # wide int4 at G >= 8: 1 warp per block measured 2-3% faster than 2 (A100, 2026-12-06); G 5-7 not measured
+        for nw in ((1,) if self.wide_int4 and G >= 8 else (4, 2, 1)):
             if self.decode_smem(nw) <= SMEM_LIMIT:
                 return nw
         raise BuildError(f"head_dim={D} with {G} q heads per kv head exceeds shared memory")
@@ -146,10 +157,11 @@ class GpuConfig:
     def kernels(self) -> dict[str, str]:
         D, B, G, IN, NW = self.head_dim, self.bits, self.group, _DTYPES[self.dtype], self.warps
         dec = "kush_decode_tc" if self.tensor_cores else "kush_decode"
+        variant = ", 0, 0, 0" if self.wide_int4 else ""             # MODE 0, PF 0, ST 0 (see wide_int4)
         return {
             "append": f"kush_append[{D}, {B}, {IN}]",
             "write": f"kush_write[{D}, {B}, {IN}]",
-            "decode": f"{dec}[{D}, {B}, {G}, {NW}, {IN}]",
+            "decode": f"{dec}[{D}, {B}, {G}, {NW}, {IN}{variant}]",
             "combine": f"kush_combine[{D}, {G}, {IN}]",
             "fwht": f"kush_fwht[{D}, {IN}]",
             "unpack": f"kush_unpack[{D}, {B}, {IN}]",

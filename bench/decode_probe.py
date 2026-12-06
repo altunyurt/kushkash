@@ -235,13 +235,20 @@ def tally_lines(name: str, s: dict, mhz: float | None) -> list[str]:
     return out + [""]
 
 
+def with_mode(inst: str, mode: int) -> str:
+    """kush_decode_tc[D, B, G, NW, IN] or [D, B, G, NW, IN, MODE, PF, ST] -> the same instance with MODE = mode."""
+    head, args = inst[:inst.index("[") + 1], [x.strip() for x in inst[inst.index("[") + 1:-1].split(",")]
+    args = args[:5] + [str(mode)] + args[6:]
+    return head + ", ".join(args) + "]"
+
+
 def build(cfg, mode: int, maxnreg: int | None = None) -> tuple[str, str, tuple[str, ...]]:
     """PTX of kush_decode_tc[..., mode] for cfg (cached like the package kernels); maxnreg caps its registers."""
     from kushkash import _build as B
     inst = cfg.kernels()["decode"]
     if not inst.startswith("kush_decode_tc["):
         raise SystemExit(f"decode_probe: {cfg} uses the CUDA-core kernel; the probe covers kush_decode_tc only")
-    inst = inst[:-1] + f", {mode}]"
+    inst = with_mode(inst, mode)
     out = B.cache_root() / f"probe-{B._key(repr(cfg), str(mode), files=('quant.mojo', 'gpu.mojo'))}"
     path = out / "decode.ptx"
     if not path.exists():

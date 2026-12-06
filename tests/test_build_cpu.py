@@ -18,13 +18,23 @@ SMEM_LIMIT, GpuConfig = _b.SMEM_LIMIT, _b.GpuConfig
 PTXAS = {(256, 4, 7, 2): 50160, (256, 4, 8, 2): 51840, (256, 4, 7, 1): 30912, (256, 4, 8, 1): 32576,
          (256, 4, 4, 2): 45120, (256, 8, 7, 2): 45552, (256, 8, 8, 2): 47232,
          (256, 4, 9, 2): 48528, (256, 8, 9, 2): 48528, (256, 4, 12, 1): 38496, (256, 8, 12, 1): 38496}
+# int4 D 256 rows above were measured with the scale staging on (0.6.4's build); without it (0.6.5's build), ptxas -v
+# sm_80, 2026-12-06:
+PTXAS_UNSTAGED = {(256, 4, 8, 2): 47232, (256, 4, 8, 1): 30272, (256, 4, 4, 2): 40512}
 
 
 @pytest.mark.parametrize("key", sorted(PTXAS))
 def test_decode_smem_matches_ptxas(key):
     D, bits, G, nw = key
-    est = GpuConfig(D, bits, G, "float16", "sm_80").decode_smem(nw)
+    est = GpuConfig(D, bits, G, "float16", "sm_80").decode_smem(nw, stage=True)
     assert est == PTXAS[key]
+
+
+@pytest.mark.parametrize("key", sorted(PTXAS_UNSTAGED))
+def test_decode_smem_matches_ptxas_unstaged(key):
+    D, bits, G, nw = key
+    cfg = GpuConfig(D, bits, G, "float16", "sm_80")
+    assert cfg.decode_smem(nw) == cfg.decode_smem(nw, stage=False) == PTXAS_UNSTAGED[key]   # the build's default
 
 
 @pytest.mark.parametrize("arch", ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120"])
@@ -36,6 +46,15 @@ def test_warps_fit_static_shared_memory(arch, D, bits, G):
     assert cfg.decode_smem(cfg.warps) <= SMEM_LIMIT
 
 
-def test_int4_scale_staging_drops_d256_g7_g8_to_one_warp():
-    assert [GpuConfig(256, 4, G, "float16", "sm_80").warps for G in (6, 7, 8)] == [2, 1, 1]
+def test_wide_int4_build():
+    """D 256 int4 (0.6.5): no prefetch / staging; G <= 7 gets 2 warps, G 8 one (measured faster on the A100)."""
+    assert [GpuConfig(256, 4, G, "float16", "sm_80").warps for G in (4, 6, 7, 8)] == [2, 2, 2, 1]
     assert [GpuConfig(256, 8, G, "float16", "sm_80").warps for G in (7, 8)] == [2, 2]   # int8: no staging
+    assert GpuConfig(256, 4, 8, "float16", "sm_90").kernels()["decode"] == \
+        "kush_decode_tc[256, 4, 8, 1, DType.float16, 0, 0, 0]"
+    assert GpuConfig(256, 4, 4, "bfloat16", "sm_100").kernels()["decode"] == \
+        "kush_decode_tc[256, 4, 4, 2, DType.bfloat16, 0, 0, 0]"
+    for D, bits in ((128, 4), (256, 8)):                                  # unchanged builds
+        k = GpuConfig(D, bits, 4, "float16", "sm_90").kernels()["decode"]
+        assert k.endswith("DType.float16]") and not GpuConfig(D, bits, 4, "float16", "sm_90").wide_int4
+    assert GpuConfig(128, 4, 4, "float16", "sm_80").warps == 4

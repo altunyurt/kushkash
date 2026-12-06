@@ -31,9 +31,10 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-SETS = {   # name: (hkv, G, D, variants). "default" = the kernel serving uses today (kushkash 0.6.4 policy)
-    "d256g8": (2, 8, 256, ["default", "n2.pf0.st0", "n1.pf0.st1", "n1.pf0.st0", "n2.pf1.st0"]),
-    "d256g4": (4, 4, 256, ["default", "n2.pf0.st1", "n2.pf0.st0"]),
+SETS = {   # name: (hkv, G, D, variants). "default" = the kernel serving uses (0.6.5: D 256 int4 = n1 / n2, pf0, st0;
+           # n1.pf1.st1 / n2.pf1.st1 = 0.6.4's). Run on a new GPU: a variant passing the bar there beats the default.
+    "d256g8": (2, 8, 256, ["default", "n1.pf1.st1", "n2.pf0.st0", "n1.pf0.st1", "n2.pf1.st0"]),
+    "d256g4": (4, 4, 256, ["default", "n2.pf1.st1", "n2.pf0.st1"]),
     "d128g4": (8, 4, 128, ["default", "n4.pf0.st1", "n4.pf1.st0", "n4.pf0.st0"]),
 }
 BARS = {256: 0.95, 128: 0.97}
@@ -70,7 +71,7 @@ def instance(cfg, v: str) -> tuple[str, int]:
     if smem > B.SMEM_LIMIT:
         raise ValueError(f"{v}: {smem} B static shared memory > {B.SMEM_LIMIT}")
     head = inst[:inst.index("[") + 1]
-    D, bits, G, _, IN = [x.strip() for x in inst[len(head):-1].split(",")]
+    D, bits, G, _, IN = [x.strip() for x in inst[len(head):-1].split(",")][:5]
     return f"{head}{D}, {bits}, {G}, {nw}, {IN}, 0, {pf}, {st}]", nw
 
 

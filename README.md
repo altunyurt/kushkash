@@ -129,6 +129,11 @@ format on the A100, one on the H100, two on the B200.
 - **0.6.3's decode kernel** (each page's scale block copied to shared memory one page ahead) against 0.6.2's, kernel
   alone (`bench/decode_probe.py`, 128 sequences x 4,096 tokens): A100 80 GB -15.6%, B200 -17.8%, RTX PRO 6000 -1.6%,
   L4 -0.8% (the last two are limited by memory bandwidth).
+- **0.6.5's head_dim 256 int4 decode kernel** (built without the code prefetch and the scale staging, which pushed it
+  past 255 registers into 248 bytes of spilled local memory per thread) against 0.6.4's, kernel alone
+  (`bench/decode_variants.py`, A100, 128 sequences x 4,096 and 16 x 16,384 tokens): 4 query heads per KV head
+  0.570x / 0.577x the time, 8 per KV head 0.567x / 0.578x. head_dim 128 builds are unchanged. Other GPUs: not
+  measured.
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 1.
 
