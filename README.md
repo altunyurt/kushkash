@@ -133,7 +133,9 @@ format on the A100, one on the H100, two on the B200.
   past 255 registers into 248 bytes of spilled local memory per thread) against 0.6.4's, kernel alone
   (`bench/decode_variants.py`, A100, 128 sequences x 4,096 and 16 x 16,384 tokens): 4 query heads per KV head
   0.570x / 0.577x the time, 8 per KV head 0.567x / 0.578x. head_dim 128 builds are unchanged. Other GPUs: not
-  measured.
+  measured. Serving, Qwen3.6-35B-A3B (head_dim 256, 10 attention layers of 40) on an A100 80 GB, vLLM 0.34,
+  4,096 + 2,048-token requests, 58 in flight, one wave per run: kushkash int4 1,389.5 tok/s with 0.6.4's kernel
+  (three runs within 0.04%), 1,447.5 with 0.6.5's (+4.2%; 41.7 -> 40.0 ms per step).
 
 Reproduce: [section 12](#reproduce-the-numbers-in-this-readme), item 1.
 
