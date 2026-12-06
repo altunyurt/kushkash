@@ -58,3 +58,14 @@ def test_wide_int4_build():
         k = GpuConfig(D, bits, 4, "float16", "sm_90").kernels()["decode"]
         assert k.endswith("DType.float16]") and not GpuConfig(D, bits, 4, "float16", "sm_90").wide_int4
     assert GpuConfig(128, 4, 4, "float16", "sm_80").warps == 4
+
+
+def test_gpu_cache_key_follows_kernel_instances(monkeypatch):
+    """A changed build policy (same cfg, same Mojo files, different kernel instances) must get a new cache dir."""
+    monkeypatch.setattr(_b, "_mojo_version", lambda: "mojo 1.2.0")
+    cfg = GpuConfig(256, 4, 8, "bfloat16", "sm_80")
+    new = _b.gpu_cache_dir(cfg)
+    assert new == _b.gpu_cache_dir(GpuConfig(256, 4, 8, "bfloat16", "sm_80"))       # stable
+    old = {k: v.replace(", 0, 0, 0]", "]") for k, v in cfg.kernels().items()}       # 0.6.4's instances
+    monkeypatch.setattr(GpuConfig, "kernels", lambda self: old)
+    assert _b.gpu_cache_dir(cfg) != new

@@ -241,11 +241,18 @@ def _emit_ptx(cfg: GpuConfig, arch: str, tmp: Path) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in re.finditer(r"@@(\w+)\n(.*?)(?=\n@@|\Z)", text, re.S)}
 
 
+def gpu_cache_dir(cfg: GpuConfig) -> Path:
+    """Build directory of cfg's kernels. The key covers the kernel instances, not only cfg and the Mojo sources:
+    a build-policy change in this file (0.6.5: head_dim 256 int4 decode without prefetch / staging) must not reuse
+    PTX built under the old policy (it did, 2026-12-06: an A/B of 0.6.4 vs 0.6.5 ran the same cached kernel)."""
+    return cache_root() / f"gpu-{_key(repr(cfg), *cfg.kernels().values(), files=('quant.mojo', 'gpu.mojo'))}"
+
+
 @lru_cache(None)
 def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
     """{kernel: (ptx path, entry name, PTX param types)}. Builds for cfg.arch; if this Mojo
     cannot target it, falls back to sm_80 PTX (JIT-compiled by the driver)."""
-    out = cache_root() / f"gpu-{_key(repr(cfg), files=('quant.mojo', 'gpu.mojo'))}"
+    out = gpu_cache_dir(cfg)
     if not (out / "ok").exists():
         cache_root().mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(dir=cache_root()))
