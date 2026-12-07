@@ -27,9 +27,10 @@ classifiers = [
 dependencies = ["torch>=2.5", "mojo>=1.1,<1.3", "max-core>=26.6,<26.8"]   # tested up to mojo 1.2 / max-core 26.7
 
 [project.optional-dependencies]
+# nothing here is installed by `uv sync`: these are opt-in (`uv sync --extra vllm` etc.)
 hf = ["transformers>=5.0"]
 vllm = ["vllm>=0.31,<0.35"]
-sglang = ["sglang==0.5.22"]
+sglang = ["sglang==0.5.22; python_version >= '3.11'"]
 test = ["pytest", "transformers>=5.0", "nbformat"]
 
 [project.urls]
@@ -42,6 +43,13 @@ kushkash = "kushkash.vllm:register"
 
 [project.entry-points."sglang.srt.plugins"]
 kushkash = "kushkash.sglang:register"
+
+[tool.uv]
+# `uv sync` installs `dependencies` (torch, mojo, max-core) only; the extras are opt-in:
+#   uv sync --extra test | --extra hf | --extra vllm | --extra sglang
+# The last two can never resolve together (vllm needs openai>=2.25.0, every sglang release pins an
+# exact openai: 0.5.22 -> 2.6.1, 0.5.23 / 1.0.0 -> 2.8.0), so uv forks the lock instead of failing.
+conflicts = [[{ extra = "vllm" }, { extra = "sglang" }]]
 
 [tool.setuptools]
 # kush holds the Mojo sources (no .py files); listing it keeps setuptools from warning
