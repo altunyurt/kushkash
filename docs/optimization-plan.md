@@ -585,9 +585,8 @@ hardware behavior the docs do not pin down; bench/tc8_ldsm_probe.py dumps them i
 
 ## 12. State ledger (2026-12-14, probe dump decoded, kernel fixed)
 
-The B200 probe dump (bench/tc8_ldsm_probe.py) settled both open questions (note: the dump came
-from the pre-fix probe; the m16n16 conclusion follows from its clamped-address artifact, and the
-fixed lane*16 probe has not been re-run on the B200):
+The B200 probe dump (bench/tc8_ldsm_probe.py) settled both open questions, and a second run with
+the fixed lane*16 probe confirmed the per-lane row-address model directly:
 1. Nibble expansion order = memory order (byte v//2, low then high): values interleave
    low/high dims. `_tc8_dim` and the Q quantize / alpha / kbs / tail / merge dims fixed.
 2. m16n16.x2.trans takes one 16-byte row address per lane (matrix 0 = lanes 0-15, matrix 1
@@ -598,7 +597,16 @@ Also confirmed by the dump: m8n16.x2 exactly as implemented, unsigned expansion,
 docs/sm-arch-decode.md corrected (both wrong claims). Static gates re-verified: D=128/G=4
 130 regs, D=256/G=4 180, G=8 168, all 0 spills, 0 stack.
 
+## 13. State ledger (2026-12-14, B200 run 2: correctness PASS)
+
+With the _stage4 lane fix, the fixed probe re-run, and the layout fixes in place:
+- bench/tc8_check.py ALL PASS (max abs diff vs the fp16 kernel: 1.49e-2 at S=16/N=4096/G=4/D=128,
+  2.41e-2 with a 27-token tail, 4.35e-2 at D=256/G=8 - the expected int8/uint8 quantization noise).
+- Kernel time vs the fp16 kernel: 1.22x / 1.13x / 1.05x SLOWER (65.2/76.7/88.2 us; 1191/1012/434
+  GB/s). Correctness first; the speedup is the measured-round work: single-pass Q quantize, the
+  cp.async scale staging, tile double-buffering, and .maxnreg tuning (sections 10-12).
+
 Next actions, in order:
-1. On the B200 box: re-run `KUSHKASH_TC8=1 python bench/tc8_check.py`.
-2. Then the quality gates (ppl/GSM8K) and the measured-round optimizations (single-pass
-   Q quantize, scale staging, .maxnreg).
+1. On the B200 box: decode_probe for the loads/math split at the headline shape (S=128, N=4096).
+2. Measured-round optimizations: single-pass Q quantize, scale staging, .maxnreg.
+3. Quality gates (ppl/GSM8K); then default decode_tc8 on sm_100a/sm_103a.
