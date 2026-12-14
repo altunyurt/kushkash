@@ -1,11 +1,12 @@
 """One-shot hardware probe for the sm_100a ldmatrix b4x16_p64 semantics tc8 depends on.
 
 Runs two tiny raw-PTX kernels (no Mojo compile) that stage known nibble patterns in shared
-memory, run one ldmatrix, and dump every thread's destination registers. The three patterns
+memory, run one ldmatrix, and dump every thread's destination registers. The two patterns
 identify, for both instructions, exactly which nibble of which 16-byte slot lands in which
-byte of which register, and whether the expansion is signed or unsigned:
+byte of which register, and whether the expansion is signed or unsigned.
 
-    python bench/tc8_ldsm_probe.py
+    python bench/tc8_ldsm_probe.py            # needs sm_100 (B200) or sm_103 (B300)
+    python bench/tc8_ldsm_probe.py --selftest # no GPU: check the patterns and print predictions
 
 Output is printed and also written to /tmp/tc8_ldsm_dump.json for the record.
 """
@@ -75,14 +76,51 @@ PTX = r"""
 """
 
 import json
-import os
+import sys
 import tempfile
 from pathlib import Path
 
-import torch
+# The layout the current kernel assumes (from the PTX ISA fragment figures); a mismatch in the
+# probe dump is the bug to fix.
+def slots(data8):                                    # 32 x 8 pattern bytes -> 512 bytes (8 pad each)
+    return bytes(sum((list(d) + [0] * 8 for d in data8), []))
 
-import kushkash as kk
-from kushkash import _cuda
+
+def p_nibble():
+    """P1: every 16-byte slot identical; byte b holds nibbles 2b (low) and 2b+1 (high).
+    A dump byte equal to v means "nibble v"; 0xF0|v is a sign-extended v."""
+    return slots([bytes([0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE])] * 32)
+
+
+def p_slot():
+    """P2: slot s (0..31): every data byte = s (low nibble s&0xF, high nibble s>>4)."""
+    return slots([bytes([s] * 8) for s in range(32)])
+
+
+def fmt(dump, nregs):
+    rows = []
+    for t in range(32):
+        regs = []
+        for r in range(nregs):
+            v = dump[t][r]
+            regs.append(",".join(f"{v >> (8 * b) & 0xFF:02x}" for b in range(4)))
+        rows.append(f"t{t:02d} " + " | ".join(regs))
+    return "\n".join(rows)
+
+
+def selftest():
+    p1, p2 = p_nibble(), p_slot()
+    assert len(p1) == 512 and len(p2) == 512
+    assert p1[0:8] == bytes([0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE])
+    assert p1[16:24] == p1[0:8]                     # every slot carries the same data bytes
+    assert all(p1[s * 16 + 8 + i] == 0 for s in range(32) for i in range(8))   # pads zeroed
+    assert all(p2[16 * s] == s for s in range(32))  # slot s starts with byte value s
+    assert all(p2[s * 16 + 8 + i] == 0 for s in range(32) for i in range(8))
+    print("selftest OK; 512-byte patterns as expected")
+    # predictions under the current kernel's assumptions, for eyeballing the GPU dump:
+    print("predicted probe_m8n16 p1 (all threads): d0 = d1 = [4*tid, 4*tid+1, 4*tid+2, 4*tid+3]")
+    print("predicted probe_m8n16 p2: d0 = slot(t//4), d1 = slot(8 + t//4), each byte repeated x4")
+    print("predicted probe_m16n16t p2: d0 = slot(g), d1 = slot(g+8), d2 = slot(g+16), d3 = slot(g+24)")
 
 
 def run_probe(device, name, pattern):
@@ -100,31 +138,14 @@ def run_probe(device, name, pattern):
         return out.view(32, nregs).cpu().numpy().astype("int64") & 0xFFFFFFFF
 
 
-def fmt(dump, nregs):
-    rows = []
-    for t in range(32):
-        regs = []
-        for r in range(nregs):
-            v = dump[t][r]
-            regs.append(",".join(f"{v >> (8 * b) & 0xFF:02x}" for b in range(4)))
-        rows.append(f"t{t:02d} " + " | ".join(regs))
-    return "\n".join(rows)
-
-
 def main():
+    import torch
+    from kushkash import _cuda
+
     dev = torch.cuda.current_device()
     assert _cuda.arch(dev) in ("sm_100", "sm_103"), f"needs sm_100/sm_103, got {_cuda.arch(dev)}"
     results = {}
-
-    def slots(data8):                                    # 32 x 8 pattern bytes -> 512 bytes (8 pad each)
-        return bytes(sum((list(d) + [0] * 8 for d in data8), []))
-
-    # P1: every 16-byte slot identical; byte b holds nibbles 2b (low) and 2b+1 (high).
-    # A dump byte equal to v means "nibble v"; 0xF0+v is a sign-extended v.
-    p1 = slots([bytes([0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE])] * 32)
-    # P2: slot s (0..31): every data byte = s | s<<4  (both nibbles = s).
-    p2 = slots([bytes([s * 17] * 8) for s in range(32)])
-
+    p1, p2 = p_nibble(), p_slot()
     for name, nregs, pat in (("probe_m8n16", 2, p1), ("probe_m8n16", 2, p2),
                              ("probe_m16n16t", 4, p1), ("probe_m16n16t", 4, p2)):
         dump = run_probe(dev, name, pat)
@@ -136,4 +157,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--selftest" in sys.argv:
+        selftest()
+    else:
+        main()
