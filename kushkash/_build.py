@@ -256,10 +256,15 @@ def gpu_cache_dir(cfg: GpuConfig) -> Path:
     return cache_root() / f"gpu-{_key(repr(cfg), *cfg.kernels().values(), files=('quant.mojo', 'gpu.mojo'))}"
 
 
-@lru_cache(None)
 def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
     """{kernel: (ptx path, entry name, PTX param types)}. Builds for cfg.arch; if this Mojo
-    cannot target it, falls back to sm_80 PTX (JIT-compiled by the driver)."""
+    cannot target it, falls back to sm_80 PTX (JIT-compiled by the driver). The kernel set
+    depends on KUSHKASH_TC8 (via cfg.kernels()), so the cache key includes it."""
+    return _gpu_modules(cfg, os.environ.get("KUSHKASH_TC8"))
+
+
+@lru_cache(None)
+def _gpu_modules(cfg: GpuConfig, tc8_env: str) -> dict[str, tuple[str, str, tuple[str, ...]]]:
     out = gpu_cache_dir(cfg)
     if not (out / "ok").exists():
         cache_root().mkdir(parents=True, exist_ok=True)
@@ -290,8 +295,8 @@ def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
         path = out / f"{name}.ptx"
         if not path.exists():                                          # poisoned dir (pre-fix fallback):
             shutil.rmtree(out, ignore_errors=True)                     # rebuild, never reuse it
-            gpu_modules.cache_clear()
-            return gpu_modules(cfg)
+            _gpu_modules.cache_clear()
+            return _gpu_modules(cfg, tc8_env)
         m = _ENTRY.search(path.read_text())
         fn = insts[name].split("[", 1)[0]
         mods[name] = (str(path), m.group(1),

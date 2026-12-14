@@ -3,6 +3,7 @@ primary context and launch on torch's current stream. No extra Python dependenci
 from __future__ import annotations
 
 import ctypes
+import os
 import struct
 import threading
 from functools import lru_cache
@@ -103,8 +104,13 @@ class Kernel:
             _check(rc, f"launch {self.name}")
 
 
-@lru_cache(None)
 def kernels(device: int, cfg: GpuConfig) -> dict[str, Kernel]:
+    """cfg.kernels() depends on KUSHKASH_TC8, so the cache key includes it."""
+    return _kernels(device, cfg, os.environ.get("KUSHKASH_TC8"))
+
+
+@lru_cache(None)
+def _kernels(device: int, cfg: GpuConfig, tc8_env: str) -> dict[str, Kernel]:
     return {name: Kernel(device, *spec) for name, spec in gpu_modules(cfg).items()}
 
 

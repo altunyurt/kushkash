@@ -585,7 +585,9 @@ hardware behavior the docs do not pin down; bench/tc8_ldsm_probe.py dumps them i
 
 ## 12. State ledger (2026-12-14, probe dump decoded, kernel fixed)
 
-The B200 probe dump (bench/tc8_ldsm_probe.py) settled both open questions:
+The B200 probe dump (bench/tc8_ldsm_probe.py) settled both open questions (note: the dump came
+from the pre-fix probe; the m16n16 conclusion follows from its clamped-address artifact, and the
+fixed lane*16 probe has not been re-run on the B200):
 1. Nibble expansion order = memory order (byte v//2, low then high): values interleave
    low/high dims. `_tc8_dim` and the Q quantize / alpha / kbs / tail / merge dims fixed.
 2. m16n16.x2.trans takes one 16-byte row address per lane (matrix 0 = lanes 0-15, matrix 1

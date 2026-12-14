@@ -109,13 +109,18 @@ def test_tc8_ptx_has_the_native_int4_instructions(monkeypatch):
     import tempfile
     from pathlib import Path
     cfg = GpuConfig(128, 4, 4, "float16", "sm_100a")
+    inst = cfg.kernels()["decode_tc8"]
     with tempfile.TemporaryDirectory() as t:
-        ptx = _b._emit_ptx(cfg, "sm_100a", Path(t))["decode_tc8"]
-    assert "ldmatrix.sync.aligned.m8n16.x2.shared::cta.b8x16.b4x16_p64" in ptx
-    assert "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8x16.b4x16_p64" in ptx
-    assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32" in ptx
-    assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32" in ptx
-    assert "__local_depot" not in ptx
+        t = Path(t)
+        ptx = _b._emit_ptx(cfg, "sm_100a", t, {"decode_tc8": inst})["decode_tc8"]
+        ptx103 = _b._emit_ptx(cfg, "sm_103a", t, {"decode_tc8": inst})["decode_tc8"]
+    for p in (ptx, ptx103):
+        assert "ldmatrix.sync.aligned.m8n16.x2.shared::cta.b8x16.b4x16_p64" in p
+        assert "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8x16.b4x16_p64" in p
+        assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32" in p
+        assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32" in p
+        assert "__local_depot" not in p
+    assert ".target sm_100a" in ptx and ".target sm_103a" in ptx103
 
 
 def test_gpu_modules_fallback_skips_tc8_and_caches(monkeypatch, tmp_path):
@@ -142,7 +147,7 @@ def test_gpu_modules_fallback_skips_tc8_and_caches(monkeypatch, tmp_path):
         return out
 
     monkeypatch.setattr(_b, "_emit_ptx", fake_emit)
-    _b.gpu_modules.cache_clear()
+    _b._gpu_modules.cache_clear()
     cfg = GpuConfig(128, 4, 4, "float16", "sm_100")
     first = _b.gpu_modules(cfg)                       # builds via the fallback
     assert set(first) == set(cfg.kernels()) - {"decode_tc8"}
@@ -150,3 +155,36 @@ def test_gpu_modules_fallback_skips_tc8_and_caches(monkeypatch, tmp_path):
     second = _b.gpu_modules(cfg)                      # cache hit: same set, no crash
     assert set(second) == set(first)
     assert len((_b.gpu_cache_dir(cfg) / "ok").read_text().splitlines()) == 2   # records what was built
+
+
+def test_gpu_modules_cache_key_follows_tc8_env(monkeypatch, tmp_path):
+    """Toggling KUSHKASH_TC8 in one process must change the kernel set: the lru_cache key
+    includes the env (otherwise tc8_check would silently keep the fp16 kernel)."""
+    monkeypatch.setenv("KUSHKASH_CACHE", str(tmp_path))
+    monkeypatch.setattr(_b, "_mojo_version", lambda: "mojo 1.2.0")
+    src = (_b.MOJO_DIR / "gpu.mojo").read_text()
+
+    def fake_emit(cfg, arch, tmp, kernels=None):
+        ks = cfg.kernels() if kernels is None else kernels
+        (tmp / "gen.mojo").write_text("")
+        out = {}
+        for name, inst in ks.items():
+            fn = inst.split("[", 1)[0]
+            params = _b.mojo_param_types(src, fn)
+            out[name] = (f".visible .entry {fn}("
+                         + ", ".join(f".param .b32 p{i}" for i in range(len(params)))
+                         + ")\n{\n\tret;\n}\n")
+        return out
+
+    monkeypatch.setattr(_b, "_emit_ptx", fake_emit)
+    _b._gpu_modules.cache_clear()
+    cfg = GpuConfig(128, 4, 4, "float16", "sm_100")
+    monkeypatch.setenv("KUSHKASH_TC8", "0")
+    off = _b.gpu_modules(cfg)
+    assert "decode_tc8" not in off and len(off) == 6
+    monkeypatch.setenv("KUSHKASH_TC8", "1")
+    on = _b.gpu_modules(cfg)
+    assert "decode_tc8" in on and len(on) == 7
+    monkeypatch.setenv("KUSHKASH_TC8", "0")
+    off2 = _b.gpu_modules(cfg)
+    assert set(off2) == set(off)

@@ -41,6 +41,9 @@ Measured fragment semantics (the B200 probe dump):
 - `m16n16.x2.trans`: one 16-byte row address per lane - matrix 0 = lanes 0-15, matrix 1 = lanes
   16-31 (not eight 32-byte row pairs). (d0..d3) = the mma.m16n8k32 A operand exactly: rows g, g+8
   x cols 4tid..4tid+3 / 16+4tid..4tid+3. Lane L addresses token L's row.
+  Caveat: the committed dump (ldsm_dump) came from the pre-fix probe, whose lanes 16-31 were
+  clamped to one address - matrix 1 read that address for every row, which is what exposed the
+  per-lane semantics. The fixed probe (lane*16) has not been re-run on the B200.
 
 Two shortcuts do **not** exist here:
 

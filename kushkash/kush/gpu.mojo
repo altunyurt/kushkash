@@ -1045,8 +1045,9 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0,
 #   - m8n16.x2: thread t gets nibbles 4(t%4)..4(t%4)+3 of the slot addressed by thread t/4
 #     (d0 = matrix 0) and of the slot addressed by thread 8 + t/4 (d1 = matrix 1): exactly the
 #     mma.m16n8k32.s8 B operand (b0, b1). Slots: plane 2p row t = token t's chunk 2p.
-#   - m16n16.x2.trans: thread t gets (a0..a3) = the mma.m16n8k32 A operand; addresses are
-#     2-row token pairs (32 contiguous bytes of the chunk plane).
+#   - m16n16.x2.trans: thread t gets (a0..a3) = the mma.m16n8k32 A operand; one 16-byte row
+#     address per lane (matrix 0 = lanes 0-15, matrix 1 = lanes 16-31), so lane L addresses
+#     token L's row (B200-measured, see bench/tc8_ldsm_probe.py and docs/sm-arch-decode.md).
 #   - A operand of QK: a0/a2 = Q[head g][values 4tid..4tid+3 of chunk 2p / 2p+1]; a1/a3 = head
 #     g+8, always zero (G <= 8). C rows g+8 are dead; only c0, c1 carry scores.
 #   - B operand of PV: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..16+4tid+3][head g], built with
@@ -1121,7 +1122,7 @@ def _stage4[D: Int, BITS: Int](src: I8P, tile: Pointer[UInt8, MutUntrackedOrigin
     b4x16_p64 format ldmatrix consumes. Pad bytes are never read, so they stay uninitialized."""
     comptime DC = row_bytes[D, BITS]()
     comptime for i in range(DC // 16):
-        var w4 = src.unsafe_offset(i * 16).unsafe_bitcast[UInt32]().unsafe_load[width=4, alignment=16]()
+        var w4 = src.unsafe_offset(lane * DC + i * 16).unsafe_bitcast[UInt32]().unsafe_load[width=4, alignment=16]()
         comptime for j2 in range(2):
             var lo = w4[2 * j2] ^ XOR88
             var hi = w4[2 * j2 + 1] ^ XOR88
@@ -1210,7 +1211,7 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         var vbp = rec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
 
         # per-head Q int8 scale alpha = mx / 127 over |q*sm*ks| and the corrected K bias dot
-        # (b_k' = b_k - 8*s_k): one pass over this lane's 32 dims, quad-reduced
+        # (b_k' = b_k - 8*s_k): one pass over this lane's D/4 dims, quad-reduced
         var mx = Float32(0)
         var kbs = Float32(0)
         comptime for c in range(CHUNKS):
