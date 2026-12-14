@@ -1307,8 +1307,8 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             pf[unsafe_offset=k // 4] = pf[unsafe_offset=k // 4] | (p8 << UInt32(8 * (k % 4)))
         syncwarp()
         # B fragments: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..][head g]. Token t lives in lane
-        # (g, (t // 2) % 4), pf[t // 8] bytes (t % 4) * 2 .. +1: the two halves of pf reg (tid // 2)
-        # from lanes (g, 2tid % 4) and (g, (2tid + 1) % 4), one shfl.idx per half per register
+        # (g, (t // 2) % 4), pf[t // 16] byte (2 * (t // 8) + t % 2) % 4: the two bytes of the half
+        # (tid // 2) of the pf regs come from lanes (g, 2tid % 4) and (g, (2tid + 1) % 4)
         var sh = UInt32(16 * (tid // 2))
         var la = 4 * g + (2 * tid) % 4
         var lb = la + 1

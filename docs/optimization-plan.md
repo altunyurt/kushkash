@@ -435,7 +435,7 @@ divergent warp is measurable (Phase 3).
 | D=256 register budget | 2 warps + ≤128 regs; if not, keep D=256 on the old kernel (documented) |
 | 2× unroll I-cache thrash | revert; keep the copy |
 | D=256 stopgap exposes latency | revert to prefetch+staging per shape (measured choice) |
-| silent sm_80 fallback | hard error for tc8; PTX-hash test |
+| silent sm_80 fallback | tc8 excluded from the fallback and the scan follows what was emitted; PTX-hash test |
 | measurement noise | interleaved A/B, ≥3 rounds, report spread; use `decode_probe`'s existing harness |
 
 ## 6. Expected result and effort
@@ -520,13 +520,14 @@ Next actions, in order:
 
 ## 10. State ledger (2026-12-14, tc8 implemented)
 
-`kush_decode_tc8` landed: `kush/kush/gpu.mojo` (new section before the CUDA-core kernel),
+`kush_decode_tc8` landed: `kushkash/kush/gpu.mojo` (new section before the CUDA-core kernel),
 built by `_build.GpuConfig.kernels()` for int4 tensor-core configs on `sm_100`/`sm_103`
 (`get_gpu_target` maps both to the `a` targets; verified `.target sm_100a` / `sm_103a`),
 dispatched from `_ops.Ops` behind `KUSHKASH_TC8=1` (off until the B200 gates pass). The old
 `kush_decode_tc` and every other build are untouched; page format unchanged.
 
-Verified here (no GPU, Mojo 1.2.0 + ptxas 13.3):
+Verified here (no GPU, Mojo 1.2.0 + ptxas 13.3 from the dev box's triton bundle; the
+earlier sm-arch-decode run used ptxas 12.9 - both agree on the instruction set):
 - Emission path: `inlined_assembly` in Mojo 1.2 supports ONE output register only; the
   two/four-register ldmatrix and the four-register mma use `__mlir_op.pop.inline_asm` with
   `_type=Tuple[...]`. Without tied constraints the mma C operands are silently dropped
@@ -534,9 +535,12 @@ Verified here (no GPU, Mojo 1.2.0 + ptxas 13.3):
 - Fragment layouts re-derived from the PTX ISA 9.5 text + figures (OCR) + cute's
   copy_traits: m8n16.x2 thread t gets nibbles 4(t%4)..+3 of the slot addressed by threads
   t/4 and 8+t/4 = exactly b0/b1; m16n16.x2.trans gives exactly a0..a3; addresses are
-  2-row token pairs (32 contiguous bytes). Matches docs/sm-arch-decode.md.
+  2-row token pairs (32 contiguous bytes) - SUPERSEDED by section 12: one 16-byte row
+address per lane. See the corrected docs/sm-arch-decode.md.
 - b4x16_p64 expands UNSIGNED (LDSM.U4...), so the 0x88-per-byte XOR + bias folding
   (b_k' = b_k - 8*s_k, b_v' = b_v - 8*s_v) is exact; no per-page 8-sum needed.
+  SUPERSEDED by section 12 (B200 probe): the nibble order is memory-interleaved, not
+  "8 lows then 8 highs", and m16n16.x2.trans takes one 16-byte row address per lane.
 - sm_100a ptxas: D=128/G=4: 932 loop instr (0.6.4: 970), 130 regs, 0 spills, 35,456 B smem;
   D=256/G=4: 177 regs, 0 spills, 37,440 B; D=256/G=8: 166 regs, 0 spills, 25,664 B;
   sm_103a: identical to sm_100a. All four instructions present, no `__local_depot`.
@@ -569,16 +573,15 @@ kernel on all three shapes. A code review found five real bugs, all fixed (0df36
    sm_100a-only) - the fallback build would fail; the fallback now excludes tc8.
 Also: the tc8 PTX test skips properly when mojo is missing; dead `round` import removed.
 
-Static gates re-verified after the fixes (Mojo 1.2 + ptxas 13.3, no GPU):
+Static gates re-verified after the fixes (Mojo 1.2 + the dev box's ptxas 13.3, no GPU):
 D=128/G=4: 130 regs, 0 spills, 0 B stack, 35,456 B smem; D=256/G=4: 177 regs; G=8: 168
 regs, both 0 spills; loop ~1031 instr (scalar scale loads; vectorizing them demoted the
 SIMD to local memory, re-measure on the box). tests/test_build_cpu.py: 379 passed.
 
 Still open: the ldmatrix b4x16_p64 nibble order / m16n16.trans address semantics are
 hardware behavior the docs do not pin down; bench/tc8_ldsm_probe.py dumps them in one run
-(its --selftest prints the model's predictions). bench/static_audit.py remains unbuilt
-(Phase 0). The probe needs numpy, which torch already provides. Re-run tc8_check after
-the probe run and the next fix.
+(its --selftest records the B200-measured semantics). bench/static_audit.py remains unbuilt
+(Phase 0). Re-run tc8_check after the probe run and the next fix.
 
 ## 12. State ledger (2026-12-14, probe dump decoded, kernel fixed)
 

@@ -61,8 +61,8 @@ PTX = r"""
     add.u64 %sa, %sa, %off;
     st.shared.v4.u32 [%sa], {%r0, %r1, %r2, %r3};
     bar.sync 0;
-    shl.b32 %off32, %t, 5;
-    min.u32 %off32, %off32, 480;
+    shl.b32 %off32, %t, 4;
+    min.u32 %off32, %off32, 496;
     mov.u64 %sa, sm;
     cvt.u64.u32 %off, %off32;
     add.u64 %a, %sa, %off;
@@ -120,8 +120,9 @@ def selftest():
     # Measured on a B200 (2026-12-14): element v = nibble v (byte v//2, low then high - interleaved);
     # the expansion is unsigned. m8n16.x2: 16 addresses (lanes 0-15), 16 bytes each; d0/d1 of thread
     # t = nibbles 4(t%4)..+3 of the slot addressed by threads t/4 and 8+t/4. m16n16.x2.trans: one
-    # 16-byte row address per lane, matrix 0 = lanes 0-15, matrix 1 = lanes 16-31; (d0..d3) = the
-    # mma.m16n8k32 A fragment exactly (rows g, g+8 x cols 4tid..4tid+3 / 16+4tid..4tid+3).
+    # 16-byte row address per lane (this probe now uses lane*16), matrix 0 = lanes 0-15, matrix 1 =
+    # lanes 16-31; (d0..d3) = the mma.m16n8k32 A fragment exactly (rows g, g+8 x cols
+    # 4tid..4tid+3 / 16+4tid..4tid+3).
     print("B200-measured predictions: see the comment above selftest()")
 
 

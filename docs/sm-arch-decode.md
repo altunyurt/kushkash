@@ -135,15 +135,11 @@ fp16 (twice the PV MMAs, plus ~12 CVT per page). Neither changes the page format
 
 ## Arch selection
 
-The new instructions exist only on architecture-specific targets. Map the runtime
-capability only for the new kernel; leave the existing kernel's targets untouched:
-
-    sm_100 -> sm_100a      sm_103 -> sm_103a      sm_120 -> sm_120a
-
-Build B200 at `sm_100a` and B300 at `sm_103a` (they are not forward-compatible). Do not
-use `sm_100f`: Mojo 1.2 rejects it. `_cuda.arch()` currently returns `sm_100`, so this
-mapping is a prerequisite; without it the new kernel would fail to assemble and the
-build's `sm_80` fallback would silently keep the old path.
+The new instructions exist only on architecture-specific targets, but no mapping is needed:
+`get_gpu_target["sm_100"]` and `["sm_103"]` already emit `.target sm_100a` / `.target sm_103a`
+in the current Mojo (verified by emitting tc8 PTX). Do not use `sm_100f`: Mojo 1.2 rejects it.
+The `sm_80` fallback excludes tc8 and the module scan follows what was emitted (see finding 1
+in docs/sm-100-issues.md).
 
 ## Instruction and time budget
 

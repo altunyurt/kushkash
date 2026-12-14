@@ -71,9 +71,11 @@ def test_gpu_cache_key_follows_kernel_instances(monkeypatch):
     assert _b.gpu_cache_dir(cfg) != new
 
 
-def test_tc8_kernel_dispatch():
-    """decode_tc8 exists only for int4 tensor-core configs on sm_100 / sm_103 (Blackwell datacenter)."""
+def test_tc8_kernel_dispatch(monkeypatch):
+    """decode_tc8 builds only for int4 tensor-core sm_100 / sm_103 AND the KUSHKASH_TC8 opt-in."""
     tc8 = "kush_decode_tc8[128, 4, 4, 4, DType.float16]"
+    assert "decode_tc8" not in GpuConfig(128, 4, 4, "float16", "sm_100").kernels()   # off by default
+    monkeypatch.setenv("KUSHKASH_TC8", "1")
     assert GpuConfig(128, 4, 4, "float16", "sm_100").kernels()["decode_tc8"] == tc8
     assert GpuConfig(128, 4, 4, "float16", "sm_103").kernels()["decode_tc8"] == tc8
     assert "decode_tc8" not in GpuConfig(128, 4, 4, "float16", "sm_120").kernels()  # compiles, not dispatched
@@ -86,22 +88,24 @@ def test_tc8_static_shared_memory_fits():
     """The tc8 tiles (2 * CHUNKS * 512 B per warp) plus q / tail / merge scratch fit 48 KB at the
     warps the shared estimator picks. Mirrors the kush_decode_tc invariant in test_warps_fit."""
     for arch in ("sm_100", "sm_103"):
-        for D, G in ((128, 1), (128, 4), (128, 8), (256, 1), (256, 4), (256, 8)):
-            cfg = GpuConfig(D, 4, G, "float16", arch)
-            nw = cfg.warps
-            smem = nw * 2 * (D // 2 // 8) * 512 + G * D * 4 + G * 32 * 4 + nw * G * 4
-            assert smem <= SMEM_LIMIT, (D, G, nw, smem)
-            # the merge scratch aliases the K tile: nw * chunks * 512 >= nw * G * D * 4
-            assert nw * (D // 2 // 8) * 512 >= nw * G * D * 4
+        for D in (128, 256):
+            for G in range(1, 9):
+                cfg = GpuConfig(D, 4, G, "float16", arch)
+                nw = cfg.warps
+                # tiles + qsm + ewt + c_m + c_l (the merge scratch aliases the K tile)
+                smem = nw * 2 * (D // 2 // 8) * 512 + G * D * 4 + G * 32 * 4 + 2 * nw * G * 4
+                assert smem <= SMEM_LIMIT, (D, G, nw, smem)
+                assert nw * (D // 2 // 8) * 512 >= nw * G * D * 4
 
 
-def test_tc8_ptx_has_the_native_int4_instructions():
+def test_tc8_ptx_has_the_native_int4_instructions(monkeypatch):
     """The tc8 emission gate (docs/sm-arch-decode.md): the four sm_100a instructions must appear in the
     emitted PTX and Mojo must not spill to local memory. Slow: runs the Mojo compiler."""
     try:
         _b.mojo_exe()                                # raises if `mojo` is not on PATH
     except _b.BuildError:
         pytest.skip("mojo not installed")
+    monkeypatch.setenv("KUSHKASH_TC8", "1")          # kernels() gates tc8 on the opt-in
     import tempfile
     from pathlib import Path
     cfg = GpuConfig(128, 4, 4, "float16", "sm_100a")
@@ -112,3 +116,37 @@ def test_tc8_ptx_has_the_native_int4_instructions():
     assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32" in ptx
     assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32" in ptx
     assert "__local_depot" not in ptx
+
+
+def test_gpu_modules_fallback_skips_tc8_and_caches(monkeypatch, tmp_path):
+    """A native-arch emit failure must fall back to sm_80 without decode_tc8, and the published dir
+    must be scanable on later (cache-hit) calls: audit finding 1."""
+    monkeypatch.setenv("KUSHKASH_TC8", "1")
+    monkeypatch.setenv("KUSHKASH_CACHE", str(tmp_path))
+    monkeypatch.setattr(_b, "_mojo_version", lambda: "mojo 1.2.0")
+    src = (_b.MOJO_DIR / "gpu.mojo").read_text()
+
+    def fake_emit(cfg, arch, tmp, kernels=None):
+        if arch != "sm_80":
+            raise _b.BuildError("no native target")
+        ks = cfg.kernels() if kernels is None else kernels
+        assert "decode_tc8" not in ks, "the fallback must exclude tc8"
+        (tmp / "gen.mojo").write_text("")           # the real emit creates it; gpu_modules unlinks it
+        out = {}
+        for name, inst in ks.items():
+            fn = inst.split("[", 1)[0]
+            params = _b.mojo_param_types(src, fn)
+            out[name] = (f".visible .entry {fn}("
+                         + ", ".join(f".param .b32 p{i}" for i in range(len(params)))
+                         + ")\n{\n\tret;\n}\n")
+        return out
+
+    monkeypatch.setattr(_b, "_emit_ptx", fake_emit)
+    _b.gpu_modules.cache_clear()
+    cfg = GpuConfig(128, 4, 4, "float16", "sm_100")
+    first = _b.gpu_modules(cfg)                       # builds via the fallback
+    assert set(first) == set(cfg.kernels()) - {"decode_tc8"}
+    assert "decode_tc8" not in first
+    second = _b.gpu_modules(cfg)                      # cache hit: same set, no crash
+    assert set(second) == set(first)
+    assert len((_b.gpu_cache_dir(cfg) / "ok").read_text().splitlines()) == 2   # records what was built

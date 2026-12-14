@@ -11,14 +11,10 @@ The first run compiles the kernels (~10-30 s per shape, cached in $KUSHKASH_CACH
 """
 import argparse
 import os
-import sys
 
 import torch
 
 import kushkash as kk
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
 
 BAR = 5e-2                                   # max abs diff vs the fp16 kernel before the run is called wrong
 
@@ -47,35 +43,44 @@ def graphed(fn):
 
 def run(S, N, G, D, iters, seed):
     """One shape: fill two identical caches (tc8 off / on), compare one attend() output, time both."""
-    os.environ["KUSHKASH_TC8"] = "0"
-    ref = kk.KushCache(1, 8, 8 * G, D, batch_size=S, bits=4, device="cuda", dtype=torch.float16, max_length=N + 1)
-    os.environ["KUSHKASH_TC8"] = "1"
-    tc8 = kk.KushCache(1, 8, 8 * G, D, batch_size=S, bits=4, device="cuda", dtype=torch.float16, max_length=N + 1)
-    if not tc8.ops.tc8:
-        raise SystemExit(f"decode_tc8 not built or not dispatched on {torch.cuda.get_device_name()}; "
-                         f"this check needs sm_100 / sm_103 (B200 / B300)")
-    torch.manual_seed(seed)
-    chunk = max(1, 2 ** 28 // (S * 8 * D * 4))
-    for t0 in range(0, N, chunk):
-        k = torch.randn(S, 8, min(chunk, N - t0), D, device="cuda", dtype=torch.float16)
-        ref.write(0, k, k)
-        tc8.write(0, k, k)                                   # identical pages: same data, same codec
-    q = torch.randn(S, 8 * G, D, device="cuda", dtype=torch.float16)
-    oa, ob = ref.attend(0, q), tc8.attend(0, q)
-    diff = (oa - ob).abs()
-    max_abs = diff.max().item()
-    ok = max_abs < BAR
-    nbytes = ref.memory().quantized_bytes
-    t_ref = timeit(graphed(lambda: ref.attend(0, q)), iters)
-    t_tc8 = timeit(graphed(lambda: tc8.attend(0, q)), iters)
-    print(f"shape S={S} N={N} G={G} D={D}  split-K {ref.ops.splits(S, 8, N // kk.PAGE)}  "
-          f"tail {N % kk.PAGE} tokens")
-    print(f"  ref  {ref.ops.cfg.kernels()['decode']}")
-    print(f"  tc8  {tc8.ops.cfg.kernels()['decode_tc8']}")
-    print(f"  diff vs ref: max abs {max_abs:.3e}  ({'PASS' if ok else 'FAIL: fragment or staging bug'})")
-    print(f"  kernel time: ref {t_ref:8.1f} us   tc8 {t_tc8:8.1f} us   "
-          f"({t_tc8 / t_ref:5.2f}x)   tc8 {nbytes / (t_tc8 * 1e-6) / 1e9:7.0f} GB/s")
-    return ok
+    old = os.environ.get("KUSHKASH_TC8")
+    try:
+        os.environ["KUSHKASH_TC8"] = "0"
+        ref = kk.KushCache(1, 8, 8 * G, D, batch_size=S, bits=4, device="cuda", dtype=torch.float16,
+                           max_length=N + 1)
+        os.environ["KUSHKASH_TC8"] = "1"
+        tc8 = kk.KushCache(1, 8, 8 * G, D, batch_size=S, bits=4, device="cuda", dtype=torch.float16,
+                           max_length=N + 1)
+        if not tc8.ops.tc8:
+            raise SystemExit(f"decode_tc8 not built or not dispatched on {torch.cuda.get_device_name()}; "
+                             f"this check needs sm_100 / sm_103 (B200 / B300)")
+        torch.manual_seed(seed)
+        chunk = max(1, 2 ** 28 // (S * 8 * D * 4))
+        for t0 in range(0, N, chunk):
+            k = torch.randn(S, 8, min(chunk, N - t0), D, device="cuda", dtype=torch.float16)
+            ref.write(0, k, k)
+            tc8.write(0, k, k)                               # identical pages: same data, same codec
+        q = torch.randn(S, 8 * G, D, device="cuda", dtype=torch.float16)
+        oa, ob = ref.attend(0, q), tc8.attend(0, q)
+        diff = (oa - ob).abs()
+        max_abs = diff.max().item()
+        ok = max_abs < BAR
+        nbytes = ref.memory().quantized_bytes
+        t_ref = timeit(graphed(lambda: ref.attend(0, q)), iters)
+        t_tc8 = timeit(graphed(lambda: tc8.attend(0, q)), iters)
+        print(f"shape S={S} N={N} G={G} D={D}  split-K {ref.ops.splits(S, 8, N // kk.PAGE)}  "
+              f"tail {N % kk.PAGE} tokens")
+        print(f"  ref  {ref.ops.cfg.kernels()['decode']}")
+        print(f"  tc8  {tc8.ops.cfg.kernels()['decode_tc8']}")
+        print(f"  diff vs ref: max abs {max_abs:.3e}  ({'PASS' if ok else 'FAIL: fragment or staging bug'})")
+        print(f"  kernel time: ref {t_ref:8.1f} us   tc8 {t_tc8:8.1f} us   "
+              f"({t_tc8 / t_ref:5.2f}x)   tc8 {nbytes / (t_tc8 * 1e-6) / 1e9:7.0f} GB/s")
+        return ok
+    finally:
+        if old is None:
+            os.environ.pop("KUSHKASH_TC8", None)
+        else:
+            os.environ["KUSHKASH_TC8"] = old
 
 
 def main():

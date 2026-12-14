@@ -166,9 +166,11 @@ class GpuConfig:
             "fwht": f"kush_fwht[{D}, {IN}]",
             "unpack": f"kush_unpack[{D}, {B}, {IN}]",
         }
-        if B == 4 and self.tensor_cores and _sm(self.arch) in (100, 103):
-            # tc8 (ldmatrix.b4x16_p64 + IMMA) only assembles for Blackwell datacenter targets;
-            # get_gpu_target maps sm_100 -> sm_100a itself. Dispatched behind KUSHKASH_TC8.
+        if (B == 4 and self.tensor_cores and _sm(self.arch) in (100, 103)
+                and os.environ.get("KUSHKASH_TC8") == "1"):
+            # tc8 (ldmatrix.b4x16_p64 + IMMA) only assembles for Blackwell datacenter targets
+            # (get_gpu_target maps sm_100 -> sm_100a itself) and only builds when opted in:
+            # KUSHKASH_TC8 feeds the cache key via kernels(), so toggling it never reuses PTX.
             ks["decode_tc8"] = f"kush_decode_tc8[{D}, {B}, {G}, {NW}, {IN}]"
         return ks
 
@@ -275,14 +277,23 @@ def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
                 warnings.warn(f"kushkash: {name} spills registers for {cfg} (slower, still correct)")
             (tmp / f"{name}.ptx").write_text(text)
         (tmp / "gen.mojo").unlink()
-        (tmp / "ok").write_text(repr(cfg))
-        _publish(tmp, out)
-    mods = {}
+        (tmp / "ok").write_text(repr(cfg) + "\n" + " ".join(ptx))   # record what was emitted: the
+        _publish(tmp, out)                                            # scan below must match it (fallback
+    mods = {}                                                         # drops tc8, see the BuildError path)
     src = (MOJO_DIR / "gpu.mojo").read_text()
-    for name, inst in cfg.kernels().items():
+    insts = cfg.kernels()
+    ok = (out / "ok").read_text().splitlines()
+    built = ok[1].split() if len(ok) > 1 else list(insts)              # legacy dirs: kernels() was emitted
+    for name in built:
+        if name not in insts:
+            continue                                                   # env toggled since: not this set
         path = out / f"{name}.ptx"
+        if not path.exists():                                          # poisoned dir (pre-fix fallback):
+            shutil.rmtree(out, ignore_errors=True)                     # rebuild, never reuse it
+            gpu_modules.cache_clear()
+            return gpu_modules(cfg)
         m = _ENTRY.search(path.read_text())
-        fn = inst.split("[", 1)[0]
+        fn = insts[name].split("[", 1)[0]
         mods[name] = (str(path), m.group(1),
                       param_types(fn, _PARAM.findall(m.group(2)), mojo_param_types(src, fn)))
     return mods
