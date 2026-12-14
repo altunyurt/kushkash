@@ -69,3 +69,44 @@ def test_gpu_cache_key_follows_kernel_instances(monkeypatch):
     old = {k: v.replace(", 0, 0, 0]", "]") for k, v in cfg.kernels().items()}       # 0.6.4's instances
     monkeypatch.setattr(GpuConfig, "kernels", lambda self: old)
     assert _b.gpu_cache_dir(cfg) != new
+
+
+def test_tc8_kernel_dispatch():
+    """decode_tc8 exists only for int4 tensor-core configs on sm_100 / sm_103 (Blackwell datacenter)."""
+    tc8 = "kush_decode_tc8[128, 4, 4, 4, DType.float16]"
+    assert GpuConfig(128, 4, 4, "float16", "sm_100").kernels()["decode_tc8"] == tc8
+    assert GpuConfig(128, 4, 4, "float16", "sm_103").kernels()["decode_tc8"] == tc8
+    assert "decode_tc8" not in GpuConfig(128, 4, 4, "float16", "sm_120").kernels()  # compiles, not dispatched
+    assert "decode_tc8" not in GpuConfig(128, 4, 4, "float16", "sm_80").kernels()
+    assert "decode_tc8" not in GpuConfig(128, 8, 4, "float16", "sm_100").kernels()  # int8 cache: no nibbles
+    assert "decode_tc8" not in GpuConfig(128, 4, 12, "float16", "sm_100").kernels()  # G > 8: CUDA-core path
+
+
+def test_tc8_static_shared_memory_fits():
+    """The tc8 tiles (2 * CHUNKS * 512 B per warp) plus q / tail / merge scratch fit 48 KB at the
+    warps the shared estimator picks. Mirrors the kush_decode_tc invariant in test_warps_fit."""
+    for arch in ("sm_100", "sm_103"):
+        for D, G in ((128, 1), (128, 4), (128, 8), (256, 1), (256, 4), (256, 8)):
+            cfg = GpuConfig(D, 4, G, "float16", arch)
+            nw = cfg.warps
+            smem = nw * 2 * (D // 2 // 8) * 512 + G * D * 4 + G * 32 * 4 + nw * G * 4
+            assert smem <= SMEM_LIMIT, (D, G, nw, smem)
+            # the merge scratch aliases the K tile: nw * chunks * 512 >= nw * G * D * 4
+            assert nw * (D // 2 // 8) * 512 >= nw * G * D * 4
+
+
+def test_tc8_ptx_has_the_native_int4_instructions():
+    """The tc8 emission gate (docs/sm-arch-decode.md): the four sm_100a instructions must appear in the
+    emitted PTX and Mojo must not spill to local memory. Slow: runs the Mojo compiler."""
+    if not _b.mojo_exe():                              # raises if `mojo` is not on PATH
+        pytest.skip("mojo not installed")
+    import tempfile
+    from pathlib import Path
+    cfg = GpuConfig(128, 4, 4, "float16", "sm_100a")
+    with tempfile.TemporaryDirectory() as t:
+        ptx = _b._emit_ptx(cfg, "sm_100a", Path(t))["decode_tc8"]
+    assert "ldmatrix.sync.aligned.m8n16.x2.shared::cta.b8x16.b4x16_p64" in ptx
+    assert "ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8x16.b4x16_p64" in ptx
+    assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32" in ptx
+    assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32" in ptx
+    assert "__local_depot" not in ptx

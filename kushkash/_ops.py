@@ -55,6 +55,9 @@ class Ops:
             self.cfg = GpuConfig(head_dim, bits, group, str(dtype).split(".")[1], _cuda.arch(dev))
             self.k = _cuda.kernels(dev, self.cfg)          # builds + loads on first use
             self.sms = _cuda.sm_count(dev)
+            # tc8 (native 4-bit ldmatrix + IMMA decode): opt-in until the B200 gates in
+            # docs/sm-arch-decode.md pass; KUSHKASH_TC8=1 on a Blackwell datacenter GPU
+            self.tc8 = os.environ.get("KUSHKASH_TC8") == "1" and "decode_tc8" in self.k
         else:
             from . import _cpu
             if head_dim not in (64, 128, 256):
@@ -206,7 +209,7 @@ class Ops:
             nml = S * H * n_splits * self.G * 2
             assert work is not None and work.numel() >= nml + S * H * n_splits * self.G * self.D
             part_ml, part_o = work.data_ptr(), work.data_ptr() + nml * 4
-        self.k["decode"]((S, H, n_splits), 32 * self.cfg.warps, q.data_ptr(), out.data_ptr(), cache.data_ptr(),
+        self.k["decode_tc8" if self.tc8 else "decode"]((S, H, n_splits), 32 * self.cfg.warps, q.data_ptr(), out.data_ptr(), cache.data_ptr(),
                          bs, hs, tail_k.data_ptr(), tail_idx.data_ptr(), block_table.data_ptr(),
                          seq_lens.data_ptr(), block_table.stride(0), H, scale, n_splits, part_ml, part_o)
         if n_splits > 1:

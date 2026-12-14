@@ -22,7 +22,7 @@
 # into one scalar per head. Codes become floats with prmt (byte under an exponent) + one
 # add, instead of int->float conversion instructions.
 
-from std.math import exp
+from std.math import exp, round
 from std.memory import stack_allocation, bitcast
 from std.sys import inlined_assembly, size_of
 from max.gpu import thread_idx, block_idx, barrier, syncwarp
@@ -41,6 +41,7 @@ comptime P = PAGE
 
 comptime XOR8 = UInt32(0x80808080)     # signed int8 code -> unsigned (c + 128)
 comptime XOR4 = UInt32(0x08080808)     # masked nibble (two's complement) -> unsigned (c + 8)
+comptime XOR88 = UInt32(0x88888888)    # signed int4 code byte -> offset binary (c + 8) per nibble
 comptime NIB = UInt32(0x0F0F0F0F)
 comptime H64 = UInt32(0x64646464)
 
@@ -1027,6 +1028,355 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0,
     comptime if CL:                                     # split-K 1 only (part_ml is free then): 8 u64 per warp
         if lane == 0:
             part_ml.unsafe_bitcast[UInt64]().unsafe_store((((s * H + h) * NS + z) * NW + w_id) * 8, tacc)
+
+
+# ------------------------------------------------------------------ tc8 decode (sm_100a / sm_103a)
+# The native 4-bit path (docs/sm-arch-decode.md): the shared-memory load unit expands packed
+# int4 codes to bytes (ldmatrix.b8x16.b4x16_p64) and the math runs on int8 tensor cores.
+#   QK:  S[16 x 8 tok] += Q8[16 x 32] . K^T[32 x 8 tok]      mma.m16n8k32 s8 x s8 -> s32
+#   PV:  O^T[16 dims x 8 heads] += V^T[16 x 32 tok] . P^T    mma.m16n8k32 u8 x u8 -> s32
+# Page format unchanged: K/V stay 32-token rows of signed int4 codes with fp16 scales/biases.
+# Staging: XOR each code byte with 0x88 (signed nibble c -> offset binary u = c + 8, which the
+# hardware's U4 expansion returns verbatim as an s8/u8 byte) and fold the -8 into the biases
+# (b_k' = b_k - 8*s_k, b_v' = b_v - 8*s_v). Q is quantized to int8 per (page, head) with scale
+# alpha = mx/127; P to u8 per page with beta = max(exp(score-m)*s_v)/255.
+#
+# Fragment math (PTX ISA 9.7.16.5.10-11, verified against the layout figures):
+#   - m8n16.x2: thread t gets nibbles 4(t%4)..4(t%4)+3 of the slot addressed by thread t/4
+#     (d0 = matrix 0) and of the slot addressed by thread 8 + t/4 (d1 = matrix 1): exactly the
+#     mma.m16n8k32.s8 B operand (b0, b1). Slots: plane 2p row t = token t's chunk 2p.
+#   - m16n16.x2.trans: thread t gets (a0..a3) = the mma.m16n8k32 A operand; addresses are
+#     2-row token pairs (32 contiguous bytes of the chunk plane).
+#   - A operand of QK: a0/a2 = Q[head g][values 4tid..4tid+3 of chunk 2p / 2p+1]; a1/a3 = head
+#     g+8, always zero (G <= 8). C rows g+8 are dead; only c0, c1 carry scores.
+#   - B operand of PV: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..16+4tid+3][head g], built with
+#     two shfl.idx per register from the lanes that own those tokens (2tid, 2tid+1).
+
+
+@always_inline
+def _ldm_b16x2(p: Pointer[UInt8, MutUntrackedOrigin, address_space=AddressSpace.SHARED]) -> Tuple[UInt32, UInt32]:
+    """ldmatrix.m8n16.x2 b4x16_p64: (b0, b1) for the QK B operand. The two destination
+    registers are exactly the mma.m16n8k32.s8 B fragment."""
+    return __mlir_op.`pop.inline_asm`[
+        assembly="ldmatrix.sync.aligned.m8n16.x2.shared::cta.b8x16.b4x16_p64 {$0, $1}, [$2];".value,
+        _type=Tuple[UInt32, UInt32],
+        constraints="=r,=r,r".value,
+        hasSideEffects=True.__mlir_i1__(),
+        isStackAligned=False.__mlir_i1__(),
+    ](p)
+
+
+@always_inline
+def _ldm_b16x4t(p: Pointer[UInt8, MutUntrackedOrigin, address_space=AddressSpace.SHARED]) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """ldmatrix.m16n16.x2.trans b4x16_p64: (a0..a3) for the PV A operand (V^T). The four
+    destination registers are exactly the mma.m16n8k32.u8 A fragment."""
+    return __mlir_op.`pop.inline_asm`[
+        assembly="ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8x16.b4x16_p64 {$0, $1, $2, $3}, [$4];".value,
+        _type=Tuple[UInt32, UInt32, UInt32, UInt32],
+        constraints="=r,=r,=r,=r,r".value,
+        hasSideEffects=True.__mlir_i1__(),
+        isStackAligned=False.__mlir_i1__(),
+    ](p)
+
+
+@always_inline
+def _imma_s8(a: SIMD[DType.uint32, 4], b0: UInt32, b1: UInt32, c: SIMD[DType.uint32, 4]) -> SIMD[DType.uint32, 4]:
+    """mma.m16n8k32.s8.s8.s32.satfinite: QK. A = Q int8, B = K codes as offset binary. The C
+    operands are tied to the D registers (constraints 0-3), so the accumulation is exact."""
+    var r = __mlir_op.`pop.inline_asm`[
+        assembly="mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};".value,
+        _type=Tuple[UInt32, UInt32, UInt32, UInt32],
+        constraints="=r,=r,=r,=r,r,r,r,r,r,r,0,1,2,3".value,
+        hasSideEffects=True.__mlir_i1__(),
+        isStackAligned=False.__mlir_i1__(),
+    ](a[0], a[1], a[2], a[3], b0, b1, c[0], c[1], c[2], c[3])
+    return SIMD[DType.uint32, 4](r[0], r[1], r[2], r[3])
+
+
+@always_inline
+def _imma_u8(a: SIMD[DType.uint32, 4], b0: UInt32, b1: UInt32, c: SIMD[DType.uint32, 4]) -> SIMD[DType.uint32, 4]:
+    """mma.m16n8k32.u8.u8.s32.satfinite: PV. A = V codes, B = P u8. C tied to D as in _imma_s8."""
+    var r = __mlir_op.`pop.inline_asm`[
+        assembly="mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};".value,
+        _type=Tuple[UInt32, UInt32, UInt32, UInt32],
+        constraints="=r,=r,=r,=r,r,r,r,r,r,r,0,1,2,3".value,
+        hasSideEffects=True.__mlir_i1__(),
+        isStackAligned=False.__mlir_i1__(),
+    ](a[0], a[1], a[2], a[3], b0, b1, c[0], c[1], c[2], c[3])
+    return SIMD[DType.uint32, 4](r[0], r[1], r[2], r[3])
+
+
+@always_inline
+def _tc8_dim[D: Int](c: Int, v: Int) -> Int:
+    """Physical dim of value v (0..15) of chunk c (8 code bytes: low nibbles = dims 8c..8c+7,
+    high nibbles = dims D/2+8c..D/2+8c+7)."""
+    return 8 * c + v if v < 8 else D // 2 + 8 * c + v - 8
+
+
+@always_inline
+def _stage4[D: Int, BITS: Int](src: I8P, tile: Pointer[UInt8, MutUntrackedOrigin, address_space=AddressSpace.SHARED], lane: Int):
+    """One token row (DC bytes) from global into CHUNKS planes of 32 rows x 16 B (8 code bytes
+    XOR'd with 0x88 per byte, 8 unread pad bytes). Lane = token row; the 16-byte slots are the
+    b4x16_p64 format ldmatrix consumes. Pad bytes are never read, so they stay uninitialized."""
+    comptime DC = row_bytes[D, BITS]()
+    comptime for i in range(DC // 16):
+        var w4 = src.unsafe_offset(i * 16).unsafe_bitcast[UInt32]().unsafe_load[width=4, alignment=16]()
+        comptime for j2 in range(2):
+            var lo = w4[2 * j2] ^ XOR88
+            var hi = w4[2 * j2 + 1] ^ XOR88
+            tile.unsafe_offset((2 * i + j2) * 512 + lane * 16).unsafe_bitcast[UInt64]().unsafe_store(
+                UInt64(lo) | (UInt64(hi) << 32))
+
+
+@always_inline
+def _cvt_s8(x: Float32) -> UInt8:
+    """round(x) saturating to int8, one instruction (cvt.rni.sat.s8.f32); the returned byte is
+    the s8 bit pattern (the mma reads it as signed)."""
+    return inlined_assembly["cvt.rni.sat.s8.f32 $0, $1;", UInt8, constraints="=r,f"](x)
+
+
+@always_inline
+def _cvt_u8(x: Float32) -> UInt8:
+    """round(x) saturating to uint8, one instruction (cvt.rni.sat.u8.f32)."""
+    return inlined_assembly["cvt.rni.sat.u8.f32 $0, $1;", UInt8, constraints="=r,f"](x)
+
+
+def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
+    q: Pointer[Scalar[IN], MutAnyOrigin], o_ptr: Pointer[Scalar[IN], MutAnyOrigin],
+    cache: I8P, block_stride: Int32, head_stride: Int32,
+    tail_k: Pointer[Scalar[IN], MutAnyOrigin], tail_idx: I32P,
+    block_table: I32P, seq_lens: I32P, max_pages: Int32, hkv: Int32, sm: Float32,
+    n_splits: Int32, part_ml: F32P, part_o: F32P,
+):
+    """grid (S, Hkv, n_splits), block NW warps. Same contract as kush_decode_tc; int4 only,
+    D % 128 == 0, G <= 8, sm_100a / sm_103a. Each warp stages the full K and V page into its own
+    padded plane tiles (single-buffered), then one ldm + IMMA per (token group, dim group).
+    shortcut: no cp.async scale staging and no double-buffered tiles yet; the page loads expose
+    their latency (measured on the GPU box before Phase 3 pipelining)."""
+    comptime assert BITS == 4, "tc8 is the int4 path"
+    comptime assert D % 128 == 0 and G <= 8
+    comptime DC = row_bytes[D, BITS]()
+    comptime CHUNKS = DC // 8
+    comptime PLANE = 32 * 16
+    comptime DP = CHUNKS // 2                     # QK dim groups (chunk pairs)
+    comptime TA = 4 * size_of[Scalar[IN]]()
+    comptime INV127 = Float32(1) / Float32(127)
+    var s = Int(block_idx.x)
+    var h = Int(block_idx.y)
+    var z = Int(block_idx.z)
+    var NS = Int(n_splits)
+    var H = Int(hkv)
+    var w_id = Int(thread_idx.x) // WARP
+    var lane = Int(thread_idx.x) % WARP
+    var g = lane // 4
+    var tid = lane % 4
+    var hv = g < G
+    var gq = min(g, G - 1)
+    var n = Int(seq_lens[unsafe_offset=s])
+    var tail_n = n % P
+    var rng = _split_range(n // P, NS, z)
+    var bt = block_table.unsafe_offset(s * Int(max_pages))
+    var qbase = (s * H + h) * G * D
+
+    var qsm = stack_allocation[G * D, Float32, address_space=AddressSpace.SHARED, alignment=16]()
+    var ktile = stack_allocation[NW * CHUNKS * PLANE, UInt8, address_space=AddressSpace.SHARED, alignment=16]()
+    var vtile = stack_allocation[NW * CHUNKS * PLANE, UInt8, address_space=AddressSpace.SHARED, alignment=16]()
+    var ewt = stack_allocation[G * P, Float32, address_space=AddressSpace.SHARED, alignment=16]()
+    var c_m = stack_allocation[NW * G, Float32, address_space=AddressSpace.SHARED]()
+    var c_l = stack_allocation[NW * G, Float32, address_space=AddressSpace.SHARED]()
+    _load_q[D, G, NW, IN](q, qbase, sm, qsm)
+    var kp = ktile.unsafe_offset(w_id * CHUNKS * PLANE)
+    var vp = vtile.unsafe_offset(w_id * CHUNKS * PLANE)
+    var o = stack_allocation[CHUNKS * 4, Float32]()   # O^T accumulators: [chunk][(value g, g+8) x (head 2tid, 2tid+1)]
+    comptime for i in range(CHUNKS * 4):
+        o[unsafe_offset=i] = 0
+    var m = Float32.MIN
+    var l = Float32(0)
+    var vbacc = Float32(0)
+    var qf = stack_allocation[DP * 4, UInt32]()       # Q int8 A fragments, rebuilt per page
+    var sacc = stack_allocation[8, Float32]()          # scores of head g, tokens nt*8 + 2tid + e
+
+    var lp = rng[0] + w_id
+    while lp < rng[1]:
+        var nxt = lp + NW
+        var rec = _rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride)
+        _stage4[D, BITS](rec, kp, lane)
+        _stage4[D, BITS](rec.unsafe_offset(off_vq[D, BITS]()), vp, lane)
+        syncwarp()
+        var ksp = rec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
+        var kbp = rec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
+        var vsp = rec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
+        var vbp = rec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
+
+        # per-head Q int8 scale alpha = mx / 127 over |q*sm*ks| and the corrected K bias dot
+        # (b_k' = b_k - 8*s_k): one pass over this lane's 32 dims, quad-reduced
+        var mx = Float32(0)
+        var kbs = Float32(0)
+        comptime for c in range(CHUNKS):
+            var dd = 8 * c + (D // 2 - 8 if tid >= 2 else 0) + 4 * tid   # element offset in the scale arrays
+            var ks8 = ksp.unsafe_load[width=8, alignment=16](dd)
+            var kb8 = kbp.unsafe_load[width=8, alignment=16](dd)
+            comptime for j in range(4):
+                var qv = qsm[unsafe_offset=gq * D + dd + j]
+                mx = max(mx, abs(qv * Float32(ks8[j])))
+                kbs = qv.fma(Float32(kb8[j]) - 8 * Float32(ks8[j]), kbs)
+        var mxq = _quad_max(mx)
+        var inva = Float32(127) / mxq if mxq > 0 else Float32(0)
+        kbs = _quad_sum(kbs)
+        # A fragments per dim group: a0/a2 = Q[g][values 4tid..4tid+3 of chunk 2p / 2p+1],
+        # a1/a3 = head g+8 = always zero (G <= 8)
+        comptime for p in range(DP):
+            var a0b = UInt32(0)
+            var a2b = UInt32(0)
+            comptime for half in range(2):
+                var dd = 8 * (2 * p + half) + (D // 2 - 8 if tid >= 2 else 0) + 4 * tid
+                var ks8 = ksp.unsafe_load[width=8, alignment=16](dd)
+                comptime for j in range(4):
+                    var q8c = _cvt_s8(qsm[unsafe_offset=gq * D + dd + j] * Float32(ks8[j]) * inva) if hv else UInt8(0)
+                    comptime if half == 0:
+                        a0b = a0b | (UInt32(q8c) << UInt32(8 * j))
+                    else:
+                        a2b = a2b | (UInt32(q8c) << UInt32(8 * j))
+            qf[unsafe_offset=p * 4 + 0] = a0b
+            qf[unsafe_offset=p * 4 + 1] = 0
+            qf[unsafe_offset=p * 4 + 2] = a2b
+            qf[unsafe_offset=p * 4 + 3] = 0
+
+        # QK: 4 token groups x DP dim groups; C rows g+8 are dead (A rows zero)
+        comptime for nt in range(4):
+            var c4 = SIMD[DType.uint32, 4](0)
+            comptime for p in range(DP):
+                var lt = lane & 15                 # lanes 16-31: address unused, keep it valid
+                var a = kp.unsafe_offset((2 * p + Int(lt >= 8)) * PLANE + (nt * 8 + (lane & 7)) * 16)
+                var b2 = _ldm_b16x2(a)
+                c4 = _imma_s8(qf.unsafe_load[width=4, alignment=16](p * 4), b2[0], b2[1], c4)
+            comptime for e in range(2):
+                var si = Float32(bitcast[DType.int32, 1](SIMD[DType.uint32, 1](c4[e]))[0]) * mxq * INV127
+                sacc[unsafe_offset=nt * 2 + e] = si + kbs if hv else Float32(0)
+        # page-granular online softmax, head g, tokens nt*8 + 2tid + e (same as kush_decode_tc)
+        var rmax = Float32.MIN
+        comptime for i in range(8):
+            rmax = max(rmax, sacc[unsafe_offset=i])
+        var mn = max(m, _quad_max(rmax))
+        var corr = exp(m - mn)
+        var rsum = Float32(0)
+        var rvb = Float32(0)
+        var pmax = Float32(0)
+        var pv = stack_allocation[8, Float32]()     # exp(score - mn) * s_v per token
+        comptime for nt in range(4):
+            var vs2 = vsp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2).cast[DType.float32]()
+            var vb2 = vbp.unsafe_load[width=2, alignment=4](nt * 8 + tid * 2).cast[DType.float32]()
+            comptime for e in range(2):
+                var ev = exp(sacc[unsafe_offset=nt * 2 + e] - mn)
+                rsum += ev
+                rvb += ev * (vb2[e] - 8 * vs2[e])
+                var pw = ev * vs2[e]
+                pmax = max(pmax, pw)
+                pv[unsafe_offset=nt * 2 + e] = pw
+        l = l * corr + _quad_sum(rsum)
+        vbacc = vbacc * corr + _quad_sum(rvb)
+        m = mn
+        var ca = warp.shuffle_idx(corr, UInt32(tid * 8))
+        var cb = warp.shuffle_idx(corr, UInt32(tid * 8 + 4))
+        if ca != 1 or cb != 1:                      # no running max moved (most pages): exact skip
+            _rescale_ot[CHUNKS](o, ca, cb)
+        # beta: page max of exp(score - m) * s_v over all heads, shared scale (one / page)
+        var bmax = _quad_max(pmax)
+        bmax = max(bmax, warp.shuffle_idx(bmax, UInt32(lane ^ 8)))
+        bmax = max(bmax, warp.shuffle_idx(bmax, UInt32(lane ^ 16)))
+        var invb = Float32(255) / bmax if bmax > 0 else Float32(0)
+        var beta = bmax / 255
+        # P u8 per token; pf byte k = token (k // 2) * 8 + 2tid + (k % 2)
+        var pf = stack_allocation[2, UInt32]()
+        comptime for i in range(2):
+            pf[unsafe_offset=i] = 0
+        comptime for k in range(8):
+            var p8 = UInt32(_cvt_u8(pv[unsafe_offset=k] * invb))
+            pf[unsafe_offset=k // 4] = pf[unsafe_offset=k // 4] | (p8 << UInt32(8 * (k % 4)))
+        syncwarp()
+        # B fragments: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..][head g] from the lanes that own
+        # those tokens (2tid, 2tid+1), two shfl.idx per register
+        var x0 = warp.shuffle_idx(pf[unsafe_offset=0], UInt32(4 * g + 2 * tid))
+        var x1 = warp.shuffle_idx(pf[unsafe_offset=0], UInt32(4 * g + 2 * tid + 1))
+        var y0 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(4 * g + 2 * tid))
+        var y1 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(4 * g + 2 * tid + 1))
+        var b0 = (x0 & 0xFFFF) | ((x1 & 0xFFFF) << 16)
+        var b1 = (y0 & 0xFFFF) | ((y1 & 0xFFFF) << 16)
+        # PV: one ldm + IMMA per chunk; o += beta * C (fp32, rescale-safe)
+        comptime for c in range(CHUNKS):
+            var lt = lane & 15
+            var a4 = _ldm_b16x4t(vp.unsafe_offset(c * PLANE + (2 * (lt & 7) + 16 * Int(lt >= 8)) * 16))
+            var c4u = _imma_u8(SIMD[DType.uint32, 4](a4[0], a4[1], a4[2], a4[3]), b0, b1,
+                               SIMD[DType.uint32, 4](0, 0, 0, 0))
+            comptime for j in range(4):
+                var ci = Float32(bitcast[DType.int32, 1](SIMD[DType.uint32, 1](c4u[j]))[0])
+                o[unsafe_offset=c * 4 + j] = ci.fma(beta, o[unsafe_offset=c * 4 + j])
+        lp = nxt
+
+    # tail page (exact K, V rows from its record): same arithmetic as kush_decode_tc
+    if tail_n > 0 and z == NS - 1 and w_id == max(0, rng[1] - rng[0]) % NW:
+        var tk = tail_k.unsafe_offset((Int(tail_idx[unsafe_offset=s]) * H + h) * P * D)
+        var trec = _rec(cache, Int(bt[unsafe_offset=n // P]), h, block_stride, head_stride)   # tail V rows
+        var rmax = Float32.MIN
+        comptime for j in range(8):
+            var t = tid + 4 * j
+            var x = Float32.MIN
+            if hv and t < tail_n:
+                var acc4 = SIMD[DType.float32, 4](0)
+                for c in range(0, D, 4):
+                    acc4 += qsm.unsafe_load[width=4, alignment=16](g * D + c) * tk.unsafe_load[width=4, alignment=TA](t * D + c).cast[DType.float32]()
+                x = acc4.reduce_add()
+            sacc[unsafe_offset=j] = x
+            rmax = max(rmax, x)
+        var mn = max(m, _quad_max(rmax))
+        var corr = exp(m - mn) if mn > Float32.MIN else Float32(1)
+        var rsum = Float32(0)
+        comptime for j in range(8):
+            var t = tid + 4 * j
+            var ev = exp(sacc[unsafe_offset=j] - mn) if (hv and t < tail_n) else Float32(0)
+            rsum += ev
+            if hv:
+                ewt[unsafe_offset=g * P + t] = ev
+        l = l * corr + _quad_sum(rsum)
+        vbacc = vbacc * corr
+        m = mn
+        _rescale_ot[CHUNKS](o, warp.shuffle_idx(corr, UInt32(tid * 8)), warp.shuffle_idx(corr, UInt32(tid * 8 + 4)))
+        syncwarp()
+        for t in range(tail_n):
+            var wa = ewt[unsafe_offset=(tid * 2) * P + t] if tid * 2 < G else Float32(0)
+            var wb = ewt[unsafe_offset=(tid * 2 + 1) * P + t] if tid * 2 + 1 < G else Float32(0)
+            comptime for mt in range(D // 32):
+                # o[(2mt)*4 + 0..1] = dims 16mt+g (value g, chunk 2mt), heads 2tid / 2tid+1
+                # o[(2mt+1)*4 + 0..1] = dims 16mt+g+8, o[(2mt)*4 + 2..3] = dims 64+16mt+g, etc.
+                var v0 = _vdeq[D, BITS](trec, t, mt * 16 + g)
+                var v1 = _vdeq[D, BITS](trec, t, mt * 16 + g + 8)
+                var v2 = _vdeq[D, BITS](trec, t, D // 2 + mt * 16 + g)
+                var v3 = _vdeq[D, BITS](trec, t, D // 2 + mt * 16 + g + 8)
+                o[unsafe_offset=2 * mt * 4 + 0] += wa * v0
+                o[unsafe_offset=2 * mt * 4 + 1] += wb * v0
+                o[unsafe_offset=(2 * mt + 1) * 4 + 0] += wa * v1
+                o[unsafe_offset=(2 * mt + 1) * 4 + 1] += wb * v1
+                o[unsafe_offset=2 * mt * 4 + 2] += wa * v2
+                o[unsafe_offset=2 * mt * 4 + 3] += wb * v2
+                o[unsafe_offset=(2 * mt + 1) * 4 + 2] += wa * v3
+                o[unsafe_offset=(2 * mt + 1) * 4 + 3] += wb * v3
+
+    # merge warps; scratch aliases the K tiles (done with them)
+    barrier()
+    var c_acc = ktile.unsafe_bitcast[Float32]()
+    var vba = warp.shuffle_idx(vbacc, UInt32(tid * 8))
+    var vbb = warp.shuffle_idx(vbacc, UInt32(tid * 8 + 4))
+    comptime for c in range(CHUNKS):
+        comptime for j in range(4):
+            var head = tid * 2 + j % 2
+            var dim = _tc8_dim[D](c, g + 8 * Int(j >= 2))
+            if head < G:
+                c_acc[unsafe_offset=(w_id * G + head) * D + dim] = o[unsafe_offset=c * 4 + j] + (vba if j % 2 == 0 else vbb)
+    if tid == 0 and hv:
+        c_m[unsafe_offset=w_id * G + g] = m
+        c_l[unsafe_offset=w_id * G + g] = l
+    barrier()
+    _merge_store[D, G, NW, IN](c_acc, c_m, c_l, o_ptr, part_ml, part_o, qbase, ((s * H + h) * NS + z) * G, NS)
 
 
 # ------------------------------------------------------------------ CUDA-core decode

@@ -158,7 +158,7 @@ class GpuConfig:
         D, B, G, IN, NW = self.head_dim, self.bits, self.group, _DTYPES[self.dtype], self.warps
         dec = "kush_decode_tc" if self.tensor_cores else "kush_decode"
         variant = ", 0, 0, 0" if self.wide_int4 else ""             # MODE 0, PF 0, ST 0 (see wide_int4)
-        return {
+        ks = {
             "append": f"kush_append[{D}, {B}, {IN}]",
             "write": f"kush_write[{D}, {B}, {IN}]",
             "decode": f"{dec}[{D}, {B}, {G}, {NW}, {IN}{variant}]",
@@ -166,9 +166,14 @@ class GpuConfig:
             "fwht": f"kush_fwht[{D}, {IN}]",
             "unpack": f"kush_unpack[{D}, {B}, {IN}]",
         }
+        if B == 4 and self.tensor_cores and _sm(self.arch) in (100, 103):
+            # tc8 (ldmatrix.b4x16_p64 + IMMA) only assembles for Blackwell datacenter targets;
+            # get_gpu_target maps sm_100 -> sm_100a itself. Dispatched behind KUSHKASH_TC8.
+            ks["decode_tc8"] = f"kush_decode_tc8[{D}, {B}, {G}, {NW}, {IN}]"
+        return ks
 
 
-_GEN = """from kush.gpu import kush_append, kush_write, kush_decode_tc, kush_decode, kush_combine, kush_fwht, kush_unpack
+_GEN = """from kush.gpu import kush_append, kush_write, kush_decode_tc, kush_decode_tc8, kush_decode, kush_combine, kush_fwht, kush_unpack
 from max.gpu.host.compile import get_gpu_target
 from std.compile import compile_info
 
