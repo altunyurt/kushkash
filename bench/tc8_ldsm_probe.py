@@ -102,7 +102,7 @@ def fmt(dump, nregs):
     for t in range(32):
         regs = []
         for r in range(nregs):
-            v = dump[t][r]
+            v = int(dump[t][r])
             regs.append(",".join(f"{v >> (8 * b) & 0xFF:02x}" for b in range(4)))
         rows.append(f"t{t:02d} " + " | ".join(regs))
     return "\n".join(rows)
@@ -132,10 +132,10 @@ def run_probe(torch, _cuda, device, name, pattern):
         k = _cuda.Kernel(device, str(p), name, ("u64", "u64"))
         nregs = 2 if name == "probe_m8n16" else 4
         out = torch.zeros(32 * nregs, dtype=torch.int32, device=device)
-        pat = torch.tensor(pattern, dtype=torch.uint8, device=device)
+        pat = torch.tensor(list(pattern), dtype=torch.uint8, device=device)
         k((1, 1, 1), 32, pat.data_ptr(), out.data_ptr())
         torch.cuda.synchronize()
-        return out.view(32, nregs).cpu().numpy().astype("int64") & 0xFFFFFFFF
+        return (out.view(32, nregs).cpu().to(torch.int64)) & 0xFFFFFFFF
 
 
 def main(torch, _cuda):
