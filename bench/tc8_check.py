@@ -84,16 +84,16 @@ def run(S, N, G, D, iters, seed):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--iters", type=int, default=50)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--only", nargs="+", choices=["qwen8b", "tail", "wide256"],
-                    help="subset of the three shapes")
-    a = ap.parse_args()
     shapes = {"qwen8b": (16, 4096, 4, 128),        # Qwen3-8B decode shape, split-K, no tail
               "tail": (16, 4091, 4, 128),          # same with a 27-token exact tail page
               "wide256": (8, 2048, 8, 256),        # the D=256/G=8 shape the old kernel spilled on
               "headline": (128, 4096, 4, 128)}     # the shape the 2x was designed for (issue-bound)
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--only", nargs="+", choices=list(shapes),   # derived: cannot drift from the dict
+                    help="subset of the shapes")
+    a = ap.parse_args()
     order = a.only or list(shapes)
     bad = [name for name, args in [(n, shapes[n]) for n in order]
            if not run(*args, a.iters, a.seed)]
