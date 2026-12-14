@@ -12,7 +12,6 @@ The first run compiles the kernels (~10-30 s per shape, cached in $KUSHKASH_CACH
 import argparse
 import os
 import sys
-from pathlib import Path
 
 import torch
 
@@ -75,7 +74,7 @@ def run(S, N, G, D, iters, seed):
     print(f"  tc8  {tc8.ops.cfg.kernels()['decode_tc8']}")
     print(f"  diff vs ref: max abs {max_abs:.3e}  ({'PASS' if ok else 'FAIL: fragment or staging bug'})")
     print(f"  kernel time: ref {t_ref:8.1f} us   tc8 {t_tc8:8.1f} us   "
-          f"({t_tc8 / t_ref:5.2f}x)   tc8 {nbytes / (t_tc8 * 1e-3) / 1e9:7.0f} GB/s")
+          f"({t_tc8 / t_ref:5.2f}x)   tc8 {nbytes / (t_tc8 * 1e-6) / 1e9:7.0f} GB/s")
     return ok
 
 

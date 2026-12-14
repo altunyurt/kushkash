@@ -123,7 +123,7 @@ def selftest():
     print("predicted probe_m16n16t p2: d0 = slot(g), d1 = slot(g+8), d2 = slot(g+16), d3 = slot(g+24)")
 
 
-def run_probe(device, name, pattern):
+def run_probe(torch, _cuda, device, name, pattern):
     """pattern: 512 uint8 -> torch tensor. Returns the [32][regs] u32 dump."""
     with tempfile.TemporaryDirectory() as t:
         p = Path(t) / f"{name}.ptx"
@@ -138,17 +138,14 @@ def run_probe(device, name, pattern):
         return out.view(32, nregs).cpu().numpy().astype("int64") & 0xFFFFFFFF
 
 
-def main():
-    import torch
-    from kushkash import _cuda
-
+def main(torch, _cuda):
     dev = torch.cuda.current_device()
     assert _cuda.arch(dev) in ("sm_100", "sm_103"), f"needs sm_100/sm_103, got {_cuda.arch(dev)}"
     results = {}
     p1, p2 = p_nibble(), p_slot()
     for name, nregs, pat in (("probe_m8n16", 2, p1), ("probe_m8n16", 2, p2),
                              ("probe_m16n16t", 4, p1), ("probe_m16n16t", 4, p2)):
-        dump = run_probe(dev, name, pat)
+        dump = run_probe(torch, _cuda, dev, name, pat)
         results[f"{name}:{pat[:2].hex()}"] = dump.tolist()
         print(f"===== {name} pattern {'nibble-identity' if pat == p1 else 'slot-identity'} =====")
         print(fmt(dump, nregs))
@@ -160,4 +157,7 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
     else:
-        main()
+        import torch
+        from kushkash import _cuda
+
+        main(torch, _cuda)
