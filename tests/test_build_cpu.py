@@ -92,8 +92,9 @@ def test_tc8_static_shared_memory_fits():
             for G in range(1, 9):
                 cfg = GpuConfig(D, 4, G, "float16", arch)
                 nw = cfg.warps
-                # tiles + qsm + ewt + c_m + c_l (the merge scratch aliases the K tile)
-                smem = nw * 2 * (D // 2 // 8) * 512 + G * D * 4 + G * 32 * 4 + 2 * nw * G * 4
+                # tiles + qsm + ewt + c_m + c_l + scale staging (the merge scratch aliases the K tile)
+                smem = nw * 2 * (D // 2 // 8) * 512 + G * D * 4 + G * 32 * 4 + 2 * nw * G * 4 \
+                    + nw * 2 * (4 * D + 4 * 32)
                 assert smem <= SMEM_LIMIT, (D, G, nw, smem)
                 assert nw * (D // 2 // 8) * 512 >= nw * G * D * 4
 

@@ -1153,8 +1153,8 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
     """grid (S, Hkv, n_splits), block NW warps. Same contract as kush_decode_tc; int4 only,
     D % 128 == 0, G <= 8, sm_100a / sm_103a. Each warp stages the full K and V page into its own
     padded plane tiles (single-buffered), then one ldm + IMMA per (token group, dim group).
-    shortcut: no cp.async scale staging and no double-buffered tiles yet; the page loads expose
-    their latency (measured on the GPU box before Phase 3 pipelining)."""
+    shortcut: no double-buffered tiles yet; the page code loads expose their latency (the scale
+    block rides cp.async like kush_decode_tc)."""
     comptime assert BITS == 4, "tc8 is the int4 path"
     comptime assert D % 128 == 0 and G <= 8
     comptime DC = row_bytes[D, BITS]()
@@ -1197,18 +1197,30 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
     var vbacc = Float32(0)
     var qf = stack_allocation[DP * 4, UInt32]()       # Q int8 A fragments, rebuilt per page
     var sacc = stack_allocation[8, Float32]()          # scores of head g, tokens nt*8 + 2tid + e
+    comptime SB = 4 * D + 4 * P                        # bytes of a page's scale block (ks, kb, vs, vb)
+    var ssl = stack_allocation[NW * 2 * SB, Int8, address_space=AddressSpace.SHARED, alignment=16]()
 
     var lp = rng[0] + w_id
+    var kpg = 0                                        # scale staging: issue page lp's scales before the loop
+    _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(lp, max(rng[1] - 1, 0))]), h, block_stride,
+                                head_stride), ssl.unsafe_offset(w_id * 2 * SB), lane, lp < rng[1])
     while lp < rng[1]:
         var nxt = lp + NW
         var rec = _rec(cache, Int(bt[unsafe_offset=lp]), h, block_stride, head_stride)
         _stage4[D, BITS](rec, kp, lane)
         _stage4[D, BITS](rec.unsafe_offset(off_vq[D, BITS]()), vp, lane)
         syncwarp()
-        var ksp = rec.unsafe_offset(off_ks[D, BITS]()).unsafe_bitcast[Float16]()
-        var kbp = rec.unsafe_offset(off_kb[D, BITS]()).unsafe_bitcast[Float16]()
-        var vsp = rec.unsafe_offset(off_vs[D, BITS]()).unsafe_bitcast[Float16]()
-        var vbp = rec.unsafe_offset(off_vb[D, BITS]()).unsafe_bitcast[Float16]()
+        # this page's scales have landed in slot kpg % 2; issue the next page's into the other slot
+        _issue_scales[D, BITS](_rec(cache, Int(bt[unsafe_offset=min(nxt, rng[1] - 1)]), h, block_stride, head_stride),
+                               ssl.unsafe_offset(w_id * 2 * SB + ((kpg + 1) % 2) * SB), lane, nxt < rng[1])
+        async_copy_wait_group(Int32(1))
+        syncwarp()
+        var sb = ssl.unsafe_offset(w_id * 2 * SB + (kpg % 2) * SB)
+        var ksp = sb.unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+        var kbp = sb.unsafe_offset(2 * D).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+        var vsp = sb.unsafe_offset(4 * D).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+        var vbp = sb.unsafe_offset(4 * D + 2 * P).unsafe_bitcast[Float16]().unsafe_address_space_cast[AddressSpace.GENERIC]().unsafe_origin_cast[MutAnyOrigin]()
+        kpg += 1
 
         # per-head Q int8 scale alpha = mx / 127 over |q*sm*ks| and the corrected K bias dot
         # (b_k' = b_k - 8*s_k): one pass over this lane's D/4 dims, quad-reduced
