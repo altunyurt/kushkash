@@ -92,7 +92,8 @@ def main():
     a = ap.parse_args()
     shapes = {"qwen8b": (16, 4096, 4, 128),        # Qwen3-8B decode shape, split-K, no tail
               "tail": (16, 4091, 4, 128),          # same with a 27-token exact tail page
-              "wide256": (8, 2048, 8, 256)}        # the D=256/G=8 shape the old kernel spilled on
+              "wide256": (8, 2048, 8, 256),        # the D=256/G=8 shape the old kernel spilled on
+              "headline": (128, 4096, 4, 128)}     # the shape the 2x was designed for (issue-bound)
     order = a.only or list(shapes)
     bad = [name for name, args in [(n, shapes[n]) for n in order]
            if not run(*args, a.iters, a.seed)]

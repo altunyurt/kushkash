@@ -612,7 +612,18 @@ With the _stage4 lane fix, the fixed probe re-run, and the layout fixes in place
   GB/s). Correctness first; the speedup is the measured-round work: single-pass Q quantize, the
   cp.async scale staging, tile double-buffering, and .maxnreg tuning (sections 10-12).
 
+## 14. State ledger (2026-12-14, B200 run 3 with the optimizations)
+
+tc8_check on current HEAD (staging + single-pass Q + spill-free .maxnreg):
+- ALL PASS, diffs bit-identical to run 2 (1.49e-2 / 2.41e-2 / 4.35e-2) - the optimizations
+  are numerically neutral as designed.
+- Kernel time vs the fp16 kernel: 0.98x / 0.95x / 1.00x (was 1.22x / 1.13x / 1.05x in run 2):
+  tc8 is now at parity or ahead at these small batches; GB/s 1486 / 1206 / 455.
+- Still missing: the headline shape (S=128, N=4096), where the fp16 kernel is issue-bound at
+  ~2.7 TB/s and the 2x was designed for; tile double-buffering (last planned Phase-3 item).
+
 Next actions, in order:
-1. On the B200 box: decode_probe for the loads/math split at the headline shape (S=128, N=4096).
-2. Measured-round optimizations: single-pass Q quantize, scale staging, .maxnreg.
+1. On the B200 box: `KUSHKASH_TC8=1 python bench/tc8_check.py --only headline`.
+2. If the headline ratio disappoints: tile double-buffering (16-token half-tiles, the Phase-3
+   design), then the pack-path micro-opts.
 3. Quality gates (ppl/GSM8K); then default decode_tc8 on sm_100a/sm_103a.
