@@ -510,6 +510,7 @@ Both buffers come out of the memory vLLM would otherwise give to the KV cache.
 | Environment variable | Default | Effect |
 |---|---|---|
 | `KUSHKASH_BITS` | `4` | `4` or `8` bits per stored value |
+| `KUSHKASH_TC8` | `0` | `1` = use the native 4-bit decode kernel (`ldmatrix.b4x16_p64` + int8 MMA) on sm_100/sm_103 (B200/B300); opt-in until validated. Anything else runs the fp16 tensor-core kernel |
 | `KUSHKASH_ROTATE` | `auto` | Hadamard rotation ([How it works](#5-how-it-works)): `auto` = on for 4 bits only; `0` off; `1` on |
 | `KUSHKASH_PACK_MB` | `auto` | prompt workspace in MiB: `auto` = two full-length requests, 64 to 512 MiB; `0` = none, slower prompt processing |
 | `KUSHKASH_PREFILL` | `packed` | `loop` = process prompts one request at a time (slower, no workspace) |

@@ -250,7 +250,8 @@ G>8 and D not a multiple of 128. Keep it and its tests.
   `sm_100 → sm_100a`, `sm_103 → sm_103a`, `sm_120 → sm_120a`; leave the old kernel's
   targets untouched.
 - `gpu_modules` (`_build.py:240-244`) silently retries `sm_80` on `BuildError`. That
-  must be a hard error for tc8 (a silent `sm_80` build would hide a missing feature and
+  excluded tc8 from the fallback and made the module scan follow what was emitted (a silent
+  `sm_80` build would otherwise hide a missing feature and
   produce a kernel the driver cannot run as intended).
 - `GpuConfig.kernels()` (`:145-155`) hardcodes `kush_decode_tc`; add the tc8 predicate
   (`bits == 4`, `D % 128 == 0`, `G <= 8`, arch mapped to a/e) and the `STG` flag, and
@@ -435,7 +436,7 @@ divergent warp is measurable (Phase 3).
 | D=256 register budget | 2 warps + ≤128 regs; if not, keep D=256 on the old kernel (documented) |
 | 2× unroll I-cache thrash | revert; keep the copy |
 | D=256 stopgap exposes latency | revert to prefetch+staging per shape (measured choice) |
-| silent sm_80 fallback | tc8 excluded from the fallback and the scan follows what was emitted; PTX-hash test |
+| silent sm_80 fallback | tc8 excluded from the fallback; the scan follows what was emitted (implemented) |
 | measurement noise | interleaved A/B, ≥3 rounds, report spread; use `decode_probe`'s existing harness |
 
 ## 6. Expected result and effort
@@ -518,7 +519,8 @@ Next actions, in order:
 3. Implement the `STG`/`PREFETCH` decoupling and the D=256 stopgap; measure G=4/G=8.
 4. Start tc8 with the PV half behind a build flag.
 
-## 10. State ledger (2026-12-14, tc8 implemented)
+## 10. State ledger (2026-12-14, tc8 implemented - HISTORICAL, superseded by 11-13 and
+docs/sm-100-issues.md)
 
 `kush_decode_tc8` landed: `kushkash/kush/gpu.mojo` (new section before the CUDA-core kernel),
 built by `_build.GpuConfig.kernels()` for int4 tensor-core configs on `sm_100`/`sm_103`
@@ -557,7 +559,8 @@ Known gaps (measured round, in order):
 5. Runtime gates still pending: correctness vs the fp16 path, ppl/GSM8K, B200 probe
    loads >= 80% of copy, and the tc8-vs-tc comparison on RTX PRO 6000 if ever dispatched.
 
-## 11. State ledger (2026-12-14, first B200 run + review fixes)
+## 11. State ledger (2026-12-14, first B200 run + review fixes - HISTORICAL, superseded by
+12-13 and docs/sm-100-issues.md)
 
 The first B200 run (bench/tc8_check.py) failed correctness: max abs diff ~20 vs the fp16
 kernel on all three shapes. A code review found five real bugs, all fixed (0df363d..HEAD):
@@ -597,6 +600,10 @@ docs/sm-arch-decode.md corrected (both wrong claims). Static gates re-verified: 
 130 regs, D=256/G=4 180, G=8 168, all 0 spills, 0 stack.
 
 ## 13. State ledger (2026-12-14, B200 run 2: correctness PASS)
+
+Caveat (docs/sm-100-issues.md finding 1): this run predates the scale staging, single-pass Q
+quantize and .maxnreg commits (82a37ac..64301da) - current HEAD needs a re-run; 'tile
+double-buffering' below does not exist yet (the kernel docstring says so).
 
 With the _stage4 lane fix, the fixed probe re-run, and the layout fixes in place:
 - bench/tc8_check.py ALL PASS (max abs diff vs the fp16 kernel: 1.49e-2 at S=16/N=4096/G=4/D=128,

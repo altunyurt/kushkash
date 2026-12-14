@@ -43,7 +43,7 @@ def mojo_exe() -> str:
     for c in cands:
         if c and Path(c).exists():
             return c
-    raise BuildError("`mojo` not found: `pip install mojo` (>= 1.1) or set KUSHKASH_MOJO")
+    raise BuildError("`mojo` not found: `pip install mojo` (>= 1.2, pyproject requires it) or set KUSHKASH_MOJO")
 
 
 @lru_cache(None)
@@ -144,13 +144,24 @@ class GpuConfig:
         stage = nw * PAGE * (dc // 4 + 4)
         return (G * D + nw * G * D + max(stage, nw * G * D) + nw * PAGE * G + 2 * nw * G) * 4
 
+    def tc8_smem(self, nw: int) -> int:
+        """Static shared memory (bytes) of the tc8 kernel at nw warps, for the shapes tc8 would
+        build (int4 tensor-core on sm_100/sm_103): K+V tiles, q, tail weights, m/l, scale staging."""
+        D, G = self.head_dim, self.group
+        return (nw * 2 * (D // 2 // 8) * 512 + G * D * 4 + G * PAGE * 4 + 2 * nw * G * 4
+                + nw * 2 * (4 * D + 4 * PAGE))
+
     @property
     def warps(self) -> int:
-        """Warps per decode block: the most (<= 4) whose static shared memory fits."""
+        """Warps per decode block: the most (<= 4) whose static shared memory fits. tc8-eligible
+        shapes must fit BOTH kernels (the build emits both with the same NW)."""
         D, G = self.head_dim, self.group
         # wide int4 at G >= 8: 1 warp per block measured 2-3% faster than 2 (A100, 2026-12-06); G 5-7 not measured
         for nw in ((1,) if self.wide_int4 and G >= 8 else (4, 2, 1)):
             if self.decode_smem(nw) <= SMEM_LIMIT:
+                if self.bits == 4 and self.tensor_cores and _sm(self.arch) in (100, 103) \
+                        and self.tc8_smem(nw) > SMEM_LIMIT:
+                    continue
                 return nw
         raise BuildError(f"head_dim={D} with {G} q heads per kv head exceeds shared memory")
 
@@ -259,19 +270,30 @@ def gpu_cache_dir(cfg: GpuConfig) -> Path:
 
 def _maxnreg(ptx: str, n: int) -> str:
     """Insert `.maxnreg n` after the entry's parameter list (the placement bench/decode_probe.py
-    uses; ptxas accepts it there). For tc8 D=128: caps the kernel at 120 registers (ptxas fits it
-    with 0 spills, 2026-12-14) which lifts occupancy 3 -> 4 CTAs/SM."""
+    uses; ptxas accepts it there). For tc8 D=128 fp16/bf16 G<=4: caps the kernel at 120 registers
+    (ptxas fits it with 0 spills there, full matrix 2026-12-14) which lifts occupancy 3 -> 4
+    CTAs/SM. G>=5 and fp32 spill at 120, so those configs stay uncapped."""
     m = _ENTRY.search(ptx)
     if m is None:
         raise BuildError("_maxnreg: no .entry in the PTX")
     return ptx[: m.end()] + f"\n.maxnreg {n}" + ptx[m.end():]
 
 
+def _tc8_cap(cfg: GpuConfig) -> int | None:
+    """The .maxnreg cap for decode_tc8, or None: 120 for D=128 fp16/bf16 G<=4 (measured
+    spill-free), None elsewhere (G>=5 and fp32 spill at 120; D=256 keeps its natural
+    allocation)."""
+    if cfg.head_dim == 128 and cfg.group <= 4 and cfg.dtype != "float32":
+        return 120
+    return None
+
+
 def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
     """{kernel: (ptx path, entry name, PTX param types)}. Builds for cfg.arch; if this Mojo
     cannot target it, falls back to sm_80 PTX (JIT-compiled by the driver). The kernel set
-    depends on KUSHKASH_TC8 (via cfg.kernels()), so the cache key includes it."""
-    return _gpu_modules(cfg, os.environ.get("KUSHKASH_TC8"))
+    depends on KUSHKASH_TC8 (via cfg.kernels()), so the cache key includes it, normalized to
+    a bool so '0'/'false'/unset share one key."""
+    return _gpu_modules(cfg, "1" if os.environ.get("KUSHKASH_TC8") == "1" else "0")
 
 
 @lru_cache(None)
@@ -289,10 +311,10 @@ def _gpu_modules(cfg: GpuConfig, tc8_env: str) -> dict[str, tuple[str, str, tupl
             # exclude it or the fallback build itself fails (and tc8 would not load anyway)
             ptx = _emit_ptx(cfg, "sm_80", tmp, {k: v for k, v in cfg.kernels().items() if k != "decode_tc8"})
         for name, text in ptx.items():
-            if "__local_depot" in text:
+            if name == "decode_tc8" and (cap := _tc8_cap(cfg)) is not None:
+                text = _maxnreg(text, cap)     # post-process first: the spill check below must see
+            if "__local_depot" in text:        # the final text, not the pre-cap one
                 warnings.warn(f"kushkash: {name} spills registers for {cfg} (slower, still correct)")
-            if name == "decode_tc8" and cfg.head_dim == 128:
-                text = _maxnreg(text, 120)
             (tmp / f"{name}.ptx").write_text(text)
         (tmp / "gen.mojo").unlink()
         (tmp / "ok").write_text(repr(cfg) + "\n" + " ".join(ptx))   # record what was emitted: the

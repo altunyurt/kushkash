@@ -45,7 +45,7 @@ Measured fragment semantics (the B200 probe dump):
   = nibble g of token row 4tid+j, d2 = nibble g of token row 16+4tid+j, so lane L addresses
   token L's row, matrix 0 = lanes 0-15, matrix 1 = lanes 16-31.
 
-Two shortcuts do **not** exist here:
+Three shortcuts do **not** exist here:
 
 - Plain `mma ... m16n8k64.s4.s4` assembles but `ptxas` emulates it (~223 SASS instructions,
   including two `IMMA`), so it is worse than the current expansion. Do not use it.

@@ -1,6 +1,7 @@
 """CPU checks for kushkash/_build.py: the decode kernel's shared-memory estimate and the warp count picked from it."""
 import importlib.util
 import os
+import subprocess
 import sys
 
 import pytest
@@ -122,18 +123,74 @@ def test_tc8_ptx_has_the_native_int4_instructions(monkeypatch, tmp_path):
         assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32" in p
         assert "__local_depot" not in p
     assert ".target sm_100a" in ptx and ".target sm_103a" in ptx103
-    capped = _b._maxnreg(ptx, 120)                         # the D=128 cap must not spill
+    capped = _b._maxnreg(ptx, 120)                         # the D=128 fp16 G=4 cap must not spill
     assert ".maxnreg 120" in capped and ".maxnreg" not in ptx103
+    ptxas = _find_ptxas()
+    if ptxas is None:
+        pytest.skip("ptxas not found (not on PATH, not in $CUDA_HOME, not in the triton uv-cache bundle)")
+    f = tmp_path / "capped.ptx"
+    f.write_text(capped)
+    r = subprocess.run([ptxas, "-arch=sm_100a", "-v", str(f), "-o", str(tmp_path / "c.cubin")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "0 bytes spill stores" in r.stderr and "0 bytes spill loads" in r.stderr
+
+
+def _find_ptxas():
+    """ptxas from PATH, $CUDA_HOME, a triton package (site-packages bundle), or the uv caches."""
+    import glob
     import shutil
-    import subprocess
-    ptxas = shutil.which("ptxas-blackwell") or shutil.which("ptxas")
-    if ptxas:
-        f = tmp_path / "capped.ptx"
-        f.write_text(capped)
-        r = subprocess.run([ptxas, "-arch=sm_100a", "-v", str(f), "-o", str(tmp_path / "c.cubin")],
-                           capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        assert "0 bytes spill stores" in r.stderr
+    cands = [shutil.which("ptxas-blackwell"), shutil.which("ptxas")]
+    cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    cands += [os.path.join(cuda, "bin", "ptxas")]
+    roots = []
+    try:
+        import site
+        roots += site.getsitepackages() + [site.getusersitepackages()]
+    except Exception:
+        pass
+    for base in (os.path.expanduser("~/.uv_cache"), os.path.expanduser("~/.cache"),
+                 os.environ.get("UV_CACHE_DIR", "")):
+        if base:
+            roots.append(base)
+    for root in roots:
+        hits = glob.glob(os.path.join(root, "**", "triton", "backends", "nvidia", "bin", "ptxas*"),
+                         recursive=True)
+        cands += sorted(hits, reverse=True)
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def test_gpu_modules_maxnreg_policy(monkeypatch, tmp_path):
+    """The .maxnreg 120 cap applies only where ptxas is measured spill-free: D=128 fp16/bf16
+    G<=4. G=8 and fp32 stay uncapped (they spill at 120)."""
+    monkeypatch.setenv("KUSHKASH_TC8", "1")
+    monkeypatch.setenv("KUSHKASH_CACHE", str(tmp_path))
+    monkeypatch.setattr(_b, "_mojo_version", lambda: "mojo 1.2.0")
+    src = (_b.MOJO_DIR / "gpu.mojo").read_text()
+
+    def fake_emit(cfg, arch, tmp, kernels=None):
+        ks = cfg.kernels() if kernels is None else kernels
+        (tmp / "gen.mojo").write_text("")
+        out = {}
+        for name, inst in ks.items():
+            fn = inst.split("[", 1)[0]
+            params = _b.mojo_param_types(src, fn)
+            out[name] = (f".visible .entry {fn}("
+                         + ", ".join(f".param .b32 p{i}" for i in range(len(params)))
+                         + ")\n{\n\tret;\n}\n")
+        return out
+
+    monkeypatch.setattr(_b, "_emit_ptx", fake_emit)
+    _b._gpu_modules.cache_clear()
+    for D, G, dt, capped in ((128, 4, "float16", True), (128, 4, "bfloat16", True),
+                             (128, 8, "float16", False), (128, 4, "float32", False),
+                             (256, 4, "float16", False)):
+        cfg = GpuConfig(D, 4, G, dt, "sm_100")
+        txt = open(_b.gpu_modules(cfg)["decode_tc8"][0]).read()
+        assert (".maxnreg 120" in txt) == capped, (D, G, dt)
 
 
 def test_gpu_modules_fallback_skips_tc8_and_caches(monkeypatch, tmp_path):

@@ -1051,7 +1051,7 @@ def kush_decode_tc[D: Int, BITS: Int, G: Int, NW: Int, IN: DType, MODE: Int = 0,
 #   - A operand of QK: a0/a2 = Q[head g][values 4tid..4tid+3 of chunk 2p / 2p+1]; a1/a3 = head
 #     g+8, always zero (G <= 8). C rows g+8 are dead; only c0, c1 carry scores.
 #   - B operand of PV: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..16+4tid+3][head g], built with
-#     two shfl.idx per register from the lanes that own those tokens (2tid, 2tid+1).
+#     two shfl.idx per register from lanes 4*g + 2*tid % 4 and +1 (the owners of those tokens).
 
 
 @always_inline
@@ -1223,7 +1223,7 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         kpg += 1
 
         # per-head Q int8 scale alpha = mx / 127 over |q*sm*ks| and the corrected K bias dot
-        # (b_k' = b_k - 8*s_k): one pass over this lane's D/4 dims, quad-reduced; the q*sm*ks
+        # (b_k' = b_k - 8*s_k): one load pass over this lane's D/4 dims, quad-reduced; the q*sm*ks
         # products are stashed (comptime-indexed, so they stay in registers) and the quantize
         # pass below reuses them instead of reloading qsm and ks
         var mx = Float32(0)

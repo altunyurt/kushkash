@@ -105,8 +105,9 @@ class Kernel:
 
 
 def kernels(device: int, cfg: GpuConfig) -> dict[str, Kernel]:
-    """cfg.kernels() depends on KUSHKASH_TC8, so the cache key includes it."""
-    return _kernels(device, cfg, os.environ.get("KUSHKASH_TC8"))
+    """cfg.kernels() depends on KUSHKASH_TC8, so the cache key includes it (normalized to a
+    bool, same convention as _build.gpu_modules)."""
+    return _kernels(device, cfg, "1" if os.environ.get("KUSHKASH_TC8") == "1" else "0")
 
 
 @lru_cache(None)
