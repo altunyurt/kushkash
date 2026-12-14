@@ -252,8 +252,19 @@ def _emit_ptx(cfg: GpuConfig, arch: str, tmp: Path, kernels: dict[str, str] | No
 def gpu_cache_dir(cfg: GpuConfig) -> Path:
     """Build directory of cfg's kernels. The key covers the kernel instances, not only cfg and the Mojo sources:
     a build-policy change in this file (0.6.5: head_dim 256 int4 decode without prefetch / staging) must not reuse
-    PTX built under the old policy (it did, 2026-12-06: an A/B of 0.6.4 vs 0.6.5 ran the same cached kernel)."""
-    return cache_root() / f"gpu-{_key(repr(cfg), *cfg.kernels().values(), files=('quant.mojo', 'gpu.mojo'))}"
+    PTX built under the old policy (it did, 2026-12-06: an A/B of 0.6.4 vs 0.6.5 ran the same cached kernel).
+    tc8-mr120: the tc8 D=128 .maxnreg 120 post-process (2026-12-14)."""
+    return cache_root() / f"gpu-{_key(repr(cfg), *cfg.kernels().values(), 'tc8-mr120', files=('quant.mojo', 'gpu.mojo'))}"
+
+
+def _maxnreg(ptx: str, n: int) -> str:
+    """Insert `.maxnreg n` after the entry's parameter list (the placement bench/decode_probe.py
+    uses; ptxas accepts it there). For tc8 D=128: caps the kernel at 120 registers (ptxas fits it
+    with 0 spills, 2026-12-14) which lifts occupancy 3 -> 4 CTAs/SM."""
+    m = _ENTRY.search(ptx)
+    if m is None:
+        raise BuildError("_maxnreg: no .entry in the PTX")
+    return ptx[: m.end()] + f"\n.maxnreg {n}" + ptx[m.end():]
 
 
 def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
@@ -280,6 +291,8 @@ def _gpu_modules(cfg: GpuConfig, tc8_env: str) -> dict[str, tuple[str, str, tupl
         for name, text in ptx.items():
             if "__local_depot" in text:
                 warnings.warn(f"kushkash: {name} spills registers for {cfg} (slower, still correct)")
+            if name == "decode_tc8" and cfg.head_dim == 128:
+                text = _maxnreg(text, 120)
             (tmp / f"{name}.ptx").write_text(text)
         (tmp / "gen.mojo").unlink()
         (tmp / "ok").write_text(repr(cfg) + "\n" + " ".join(ptx))   # record what was emitted: the

@@ -99,7 +99,7 @@ def test_tc8_static_shared_memory_fits():
                 assert nw * (D // 2 // 8) * 512 >= nw * G * D * 4
 
 
-def test_tc8_ptx_has_the_native_int4_instructions(monkeypatch):
+def test_tc8_ptx_has_the_native_int4_instructions(monkeypatch, tmp_path):
     """The tc8 emission gate (docs/sm-arch-decode.md): the four sm_100a instructions must appear in the
     emitted PTX and Mojo must not spill to local memory. Slow: runs the Mojo compiler."""
     try:
@@ -122,6 +122,18 @@ def test_tc8_ptx_has_the_native_int4_instructions(monkeypatch):
         assert "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32" in p
         assert "__local_depot" not in p
     assert ".target sm_100a" in ptx and ".target sm_103a" in ptx103
+    capped = _b._maxnreg(ptx, 120)                         # the D=128 cap must not spill
+    assert ".maxnreg 120" in capped and ".maxnreg" not in ptx103
+    import shutil
+    import subprocess
+    ptxas = shutil.which("ptxas-blackwell") or shutil.which("ptxas")
+    if ptxas:
+        f = tmp_path / "capped.ptx"
+        f.write_text(capped)
+        r = subprocess.run([ptxas, "-arch=sm_100a", "-v", str(f), "-o", str(tmp_path / "c.cubin")],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert "0 bytes spill stores" in r.stderr
 
 
 def test_gpu_modules_fallback_skips_tc8_and_caches(monkeypatch, tmp_path):
