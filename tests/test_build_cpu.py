@@ -98,7 +98,9 @@ def test_tc8_static_shared_memory_fits():
 def test_tc8_ptx_has_the_native_int4_instructions():
     """The tc8 emission gate (docs/sm-arch-decode.md): the four sm_100a instructions must appear in the
     emitted PTX and Mojo must not spill to local memory. Slow: runs the Mojo compiler."""
-    if not _b.mojo_exe():                              # raises if `mojo` is not on PATH
+    try:
+        _b.mojo_exe()                                # raises if `mojo` is not on PATH
+    except _b.BuildError:
         pytest.skip("mojo not installed")
     import tempfile
     from pathlib import Path

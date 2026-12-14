@@ -22,7 +22,7 @@
 # into one scalar per head. Codes become floats with prmt (byte under an exponent) + one
 # add, instead of int->float conversion instructions.
 
-from std.math import exp, round
+from std.math import exp
 from std.memory import stack_allocation, bitcast
 from std.sys import inlined_assembly, size_of
 from max.gpu import thread_idx, block_idx, barrier, syncwarp
@@ -1213,13 +1213,16 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         var mx = Float32(0)
         var kbs = Float32(0)
         comptime for c in range(CHUNKS):
-            var dd = 8 * c + (D // 2 - 8 if tid >= 2 else 0) + 4 * tid   # element offset in the scale arrays
-            var ks8 = ksp.unsafe_load[width=8, alignment=16](dd)
-            var kb8 = kbp.unsafe_load[width=8, alignment=16](dd)
+            # the lane's 4 dims of the chunk: 8c+4*(tid%2)..+3 (low half) or D/2+8c+4*(tid%2)..+3
+            # (high half); scalar loads (a 16-byte vector load at 8c+4 or 8c+68 would be misaligned
+            # and the latter over-reads past the scale arrays at the last chunk)
+            var dd = 8 * c + (D // 2 - 8 if tid >= 2 else 0) + 4 * (tid % 2)
             comptime for j in range(4):
                 var qv = qsm[unsafe_offset=gq * D + dd + j]
-                mx = max(mx, abs(qv * Float32(ks8[j])))
-                kbs = qv.fma(Float32(kb8[j]) - 8 * Float32(ks8[j]), kbs)
+                var ks1 = ksp[unsafe_offset=dd + j]
+                var kb1 = kbp[unsafe_offset=dd + j]
+                mx = max(mx, abs(qv * Float32(ks1)))
+                kbs = qv.fma(Float32(kb1) - 8 * Float32(ks1), kbs)
         var mxq = _quad_max(mx)
         var inva = Float32(127) / mxq if mxq > 0 else Float32(0)
         kbs = _quad_sum(kbs)
@@ -1229,10 +1232,9 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             var a0b = UInt32(0)
             var a2b = UInt32(0)
             comptime for half in range(2):
-                var dd = 8 * (2 * p + half) + (D // 2 - 8 if tid >= 2 else 0) + 4 * tid
-                var ks8 = ksp.unsafe_load[width=8, alignment=16](dd)
+                var dd = 8 * (2 * p + half) + (D // 2 - 8 if tid >= 2 else 0) + 4 * (tid % 2)
                 comptime for j in range(4):
-                    var q8c = _cvt_s8(qsm[unsafe_offset=gq * D + dd + j] * Float32(ks8[j]) * inva) if hv else UInt8(0)
+                    var q8c = _cvt_s8(qsm[unsafe_offset=gq * D + dd + j] * Float32(ksp[unsafe_offset=dd + j]) * inva) if hv else UInt8(0)
                     comptime if half == 0:
                         a0b = a0b | (UInt32(q8c) << UInt32(8 * j))
                     else:
@@ -1271,8 +1273,11 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
                 rsum += ev
                 rvb += ev * (vb2[e] - 8 * vs2[e])
                 var pw = ev * vs2[e]
-                pmax = max(pmax, pw)
-                pv[unsafe_offset=nt * 2 + e] = pw
+                if hv:                       # g >= G lanes score 0 forever: keep their exp(0)*s_v out of beta
+                    pmax = max(pmax, pw)
+                    pv[unsafe_offset=nt * 2 + e] = pw
+                else:
+                    pv[unsafe_offset=nt * 2 + e] = 0
         l = l * corr + _quad_sum(rsum)
         vbacc = vbacc * corr + _quad_sum(rvb)
         m = mn
@@ -1280,8 +1285,10 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         var cb = warp.shuffle_idx(corr, UInt32(tid * 8 + 4))
         if ca != 1 or cb != 1:                      # no running max moved (most pages): exact skip
             _rescale_ot[CHUNKS](o, ca, cb)
-        # beta: page max of exp(score - m) * s_v over all heads, shared scale (one / page)
+        # beta: page max of exp(score - m) * s_v over all heads, shared scale (one / page);
+        # xor 4 / 8 / 16 reduce the three head bits (quad-max did the tid bits)
         var bmax = _quad_max(pmax)
+        bmax = max(bmax, warp.shuffle_idx(bmax, UInt32(lane ^ 4)))
         bmax = max(bmax, warp.shuffle_idx(bmax, UInt32(lane ^ 8)))
         bmax = max(bmax, warp.shuffle_idx(bmax, UInt32(lane ^ 16)))
         var invb = Float32(255) / bmax if bmax > 0 else Float32(0)
@@ -1294,14 +1301,18 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             var p8 = UInt32(_cvt_u8(pv[unsafe_offset=k] * invb))
             pf[unsafe_offset=k // 4] = pf[unsafe_offset=k // 4] | (p8 << UInt32(8 * (k % 4)))
         syncwarp()
-        # B fragments: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..][head g] from the lanes that own
-        # those tokens (2tid, 2tid+1), two shfl.idx per register
-        var x0 = warp.shuffle_idx(pf[unsafe_offset=0], UInt32(4 * g + 2 * tid))
-        var x1 = warp.shuffle_idx(pf[unsafe_offset=0], UInt32(4 * g + 2 * tid + 1))
-        var y0 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(4 * g + 2 * tid))
-        var y1 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(4 * g + 2 * tid + 1))
-        var b0 = (x0 & 0xFFFF) | ((x1 & 0xFFFF) << 16)
-        var b1 = (y0 & 0xFFFF) | ((y1 & 0xFFFF) << 16)
+        # B fragments: b0/b1 = P[tokens 4tid..4tid+3 / 16+4tid..][head g]. Token t lives in lane
+        # (g, (t // 2) % 4), pf[t // 8] bytes (t % 4) * 2 .. +1: the two halves of pf reg (tid // 2)
+        # from lanes (g, 2tid % 4) and (g, (2tid + 1) % 4), one shfl.idx per half per register
+        var sh = UInt32(16 * (tid // 2))
+        var la = 4 * g + (2 * tid) % 4
+        var lb = la + 1
+        var x0 = warp.shuffle_idx(pf[unsafe_offset=0], UInt32(la))
+        var x1 = warp.shuffle_idx(pf[unsafe_offset=0], UInt32(lb))
+        var y0 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(la))
+        var y1 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(lb))
+        var b0 = ((x0 >> sh) & 0xFFFF) | (((x1 >> sh) & 0xFFFF) << 16)
+        var b1 = ((y0 >> sh) & 0xFFFF) | (((y1 >> sh) & 0xFFFF) << 16)
         # PV: one ldm + IMMA per chunk; o += beta * C (fp32, rescale-safe)
         comptime for c in range(CHUNKS):
             var lt = lane & 15

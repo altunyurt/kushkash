@@ -554,10 +554,34 @@ Known gaps (measured round, in order):
 5. Runtime gates still pending: correctness vs the fp16 path, ppl/GSM8K, B200 probe
    loads >= 80% of copy, and the tc8-vs-tc comparison on RTX PRO 6000 if ever dispatched.
 
+## 11. State ledger (2026-12-14, first B200 run + review fixes)
+
+The first B200 run (bench/tc8_check.py) failed correctness: max abs diff ~20 vs the fp16
+kernel on all three shapes. A code review found five real bugs, all fixed (0df363d..HEAD):
+1. The PV P fragment shuffles for tid 2/3 read lanes 4g+4 / 4g+5 (head g+1's P) and the
+   wrong pf half. Token 4tid+j lives in lane (g, (2tid + j//2) % 4), pf[tid//4], bytes
+   (tid//2 % 2)*2 .. +1: shuffles now use lanes 4g + 2tid%4 / +1 and shift by 16*(tid//2).
+2. The beta reduction missed xor 4, so the P u8 scale was per-head-parity; added.
+3. Lanes with g >= G pollute beta with exp(0)*s_v; pmax / pv now guarded by hv.
+4. The 8-wide fp16 scale loads were 8-byte aligned for tid 1/3 (UB) and the tid 3 one
+   over-read past the scale arrays at the last chunk; back to scalar loads.
+5. The sm_80 fallback in gpu_modules emitted decode_tc8 for sm_80 (its ldmatrix/IMMA are
+   sm_100a-only) - the fallback build would fail; the fallback now excludes tc8.
+Also: the tc8 PTX test skips properly when mojo is missing; dead `round` import removed.
+
+Static gates re-verified after the fixes (Mojo 1.2 + ptxas 13.3, no GPU):
+D=128/G=4: 130 regs, 0 spills, 0 B stack, 35,456 B smem; D=256/G=4: 177 regs; G=8: 168
+regs, both 0 spills; loop ~1031 instr (scalar scale loads; vectorizing them demoted the
+SIMD to local memory, re-measure on the box). tests/test_build_cpu.py: 379 passed.
+
+Still open: the ldmatrix b4x16_p64 nibble order / m16n16.trans address semantics are
+hardware behavior the docs do not pin down; bench/tc8_ldsm_probe.py dumps them in one run
+(its --selftest prints the model's predictions). bench/static_audit.py remains unbuilt
+(Phase 0). The probe needs numpy, which torch already provides. Re-run tc8_check after
+the probe run and the next fix.
+
 Next actions, in order:
-1. On the B200 box: `KUSHKASH_TC8=1 python bench/tc8_check.py` - correctness vs the fp16
-   kernel and a kernel-time comparison on three shapes (~2 min of GPU time; the only new
-   numerics are Q int8 / P u8 rounding, so ~1e-2 diffs are expected and the check fails at 5e-2).
-   Then `bench/decode_probe.py` for the loads/math split and the copy ceiling.
-2. Single-pass Q quantize + scale staging; retune `.maxnreg` per shape.
-3. ppl/GSM8K quality gates; then default `decode_tc8` on sm_100a/sm_103a.
+1. On the B200 box: `python bench/tc8_ldsm_probe.py` - dump the true ldmatrix semantics.
+2. Fix the kernel layouts from the dump; re-run `KUSHKASH_TC8=1 bench/tc8_check.py`.
+3. Then the quality gates (ppl/GSM8K) and the measured-round optimizations (single-pass
+   Q quantize, scale staging, .maxnreg).

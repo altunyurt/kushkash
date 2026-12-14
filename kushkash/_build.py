@@ -236,10 +236,11 @@ def param_types(fn: str, ptx: list[str], mojo: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _emit_ptx(cfg: GpuConfig, arch: str, tmp: Path) -> dict[str, str]:
+def _emit_ptx(cfg: GpuConfig, arch: str, tmp: Path, kernels: dict[str, str] | None = None) -> dict[str, str]:
+    ks = cfg.kernels() if kernels is None else kernels
     body = "".join(
         f'    print("@@{name}")\n    print(String(compile_info[{inst}, emission_kind="asm", target=T]()))\n'
-        for name, inst in cfg.kernels().items())
+        for name, inst in ks.items())
     src = tmp / "gen.mojo"
     src.write_text(_GEN.format(arch=arch, body=body))
     text = _run([mojo_exe(), "run", "-I", str(PKG_DIR), str(src)], cwd=tmp)
@@ -266,7 +267,9 @@ def gpu_modules(cfg: GpuConfig) -> dict[str, tuple[str, str, tuple[str, ...]]]:
         except BuildError:
             if _sm(cfg.arch) < 80:
                 raise
-            ptx = _emit_ptx(cfg, "sm_80", tmp)
+            # sm_80 PTX JITs forward, but decode_tc8's ldmatrix/IMMA only exist on sm_100a/sm_103a:
+            # exclude it or the fallback build itself fails (and tc8 would not load anyway)
+            ptx = _emit_ptx(cfg, "sm_80", tmp, {k: v for k, v in cfg.kernels().items() if k != "decode_tc8"})
         for name, text in ptx.items():
             if "__local_depot" in text:
                 warnings.warn(f"kushkash: {name} spills registers for {cfg} (slower, still correct)")
