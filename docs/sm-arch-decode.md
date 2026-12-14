@@ -21,7 +21,8 @@ stays the default everywhere else, so A100 / L4 / RTX PRO 6000 / H100 cannot reg
 
 ## Verified instruction facts
 
-For `sm_100a`, PTX 8.8, with the toolchain in this environment:
+For `sm_100a`, PTX 8.8, with the toolchain in this environment (assembly checked with ptxas;
+fragment behavior measured on a B200 with `bench/tc8_ldsm_probe.py`, 2026-12-14):
 
 | PTX | SASS | use |
 |---|---|---|
@@ -30,8 +31,16 @@ For `sm_100a`, PTX 8.8, with the toolchain in this environment:
 | `mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32` | `IMMA.16832.S8.S8.SAT` | QK |
 | `mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.u8.s32` | `IMMA.16832.U8.U8.SAT` | PV |
 
-Both `ldmatrix` forms are one SASS instruction for 16 u4 values per lane; the hardware does
-the signed/unsigned expansion, the padding, and (for `m16n16`) the transpose.
+Measured fragment semantics (the B200 probe dump):
+- The 16 nibbles of a code chunk expand in memory order: value v = byte v//2, low nibble first
+  (unsigned). The values interleave low/high dims - the earlier "8 lows then 8 highs" note was
+  wrong, and `_tc8_dim` in gpu.mojo encodes the interleaved order.
+- `m8n16.x2`: 16 addresses (lanes 0-15), one 16-byte slot each; thread t gets nibbles
+  4(t%4)..4(t%4)+3 of the slot addressed by thread t/4 (d0 = matrix 0) and of the slot addressed
+  by thread 8 + t/4 (d1 = matrix 1): exactly the mma.m16n8k32.s8 B operand (b0, b1).
+- `m16n16.x2.trans`: one 16-byte row address per lane - matrix 0 = lanes 0-15, matrix 1 = lanes
+  16-31 (not eight 32-byte row pairs). (d0..d3) = the mma.m16n8k32 A operand exactly: rows g, g+8
+  x cols 4tid..4tid+3 / 16+4tid..4tid+3. Lane L addresses token L's row.
 
 Two shortcuts do **not** exist here:
 
@@ -74,8 +83,8 @@ The page is unchanged: K and V are 32 token rows x 64 bytes; byte j holds dim j 
 nibble) and dim j+64 (high nibble). A 64-byte row is eight 8-byte chunks, each sixteen
 4-bit values. The shared tile is plane-major: for each chunk `c` (0..7), 32 token rows of
 16 bytes (8 code bytes + 8 pad bytes, the `b4x16_p64` format). For K this lets lanes 0-7
-address 8 token rows; for V it makes a 2-token row pair contiguous (32 bytes), which
-`m16n16` requires.
+address 8 token rows; for V every lane addresses its own token row (`m16n16.x2` takes one
+16-byte row address per lane, matrix 0 = lanes 0-15, matrix 1 = lanes 16-31 - measured).
 
 Staging one page per tensor:
 
@@ -92,9 +101,10 @@ That is ~56 warp instructions per page for K and V together (8 `LDG`, 32 `LOP3`,
 16-token tile granularity (about 4 KB/warp per tile, K and V included); four warps fit
 comfortably under 48 KB with q and scales.
 
-The 16 elements of a code chunk `c` are dims `8c..8c+7` (low nibbles) followed by
-`D/2+8c..D/2+8c+7` (high nibbles). That permutation is harmless: build the Q int8
-fragment in the same order and use the inverse permutation when storing O. With PTX
+The 16 elements of a code chunk `c` expand in memory order (value v = byte v//2, low nibble
+first): dims `8c + v//2` for even v and `D/2 + 8c + v//2` for odd v - low/high interleaved.
+That permutation is harmless: build the Q int8 fragment in the same order and use the
+inverse permutation when storing O (`_tc8_dim` in gpu.mojo). With PTX
 9.4 / `ldmatrix.s8.s4` the XOR disappears and the hardware supplies signed codes
 directly; Mojo 1.2 emits PTX 8.8, so that is a later optimization, not the first step.
 

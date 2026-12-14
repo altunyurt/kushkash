@@ -580,8 +580,20 @@ hardware behavior the docs do not pin down; bench/tc8_ldsm_probe.py dumps them i
 (Phase 0). The probe needs numpy, which torch already provides. Re-run tc8_check after
 the probe run and the next fix.
 
+## 12. State ledger (2026-12-14, probe dump decoded, kernel fixed)
+
+The B200 probe dump (bench/tc8_ldsm_probe.py) settled both open questions:
+1. Nibble expansion order = memory order (byte v//2, low then high): values interleave
+   low/high dims. `_tc8_dim` and the Q quantize / alpha / kbs / tail / merge dims fixed.
+2. m16n16.x2.trans takes one 16-byte row address per lane (matrix 0 = lanes 0-15, matrix 1
+   = lanes 16-31); the earlier eight-32-byte-row-pairs model was wrong. The V address is
+   now lane * 16 (each lane's own token row); the A fragment mapping was already right.
+Also confirmed by the dump: m8n16.x2 exactly as implemented, unsigned expansion, and
+(d0..d3) = the mma.m16n8k32 A fragment.
+docs/sm-arch-decode.md corrected (both wrong claims). Static gates re-verified: D=128/G=4
+130 regs, D=256/G=4 180, G=8 168, all 0 spills, 0 stack.
+
 Next actions, in order:
-1. On the B200 box: `python bench/tc8_ldsm_probe.py` - dump the true ldmatrix semantics.
-2. Fix the kernel layouts from the dump; re-run `KUSHKASH_TC8=1 bench/tc8_check.py`.
-3. Then the quality gates (ppl/GSM8K) and the measured-round optimizations (single-pass
+1. On the B200 box: re-run `KUSHKASH_TC8=1 python bench/tc8_check.py`.
+2. Then the quality gates (ppl/GSM8K) and the measured-round optimizations (single-pass
    Q quantize, scale staging, .maxnreg).

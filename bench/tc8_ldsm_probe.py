@@ -117,10 +117,12 @@ def selftest():
     assert all(p2[16 * s] == s for s in range(32))  # slot s starts with byte value s
     assert all(p2[s * 16 + 8 + i] == 0 for s in range(32) for i in range(8))
     print("selftest OK; 512-byte patterns as expected")
-    # predictions under the current kernel's assumptions, for eyeballing the GPU dump:
-    print("predicted probe_m8n16 p1 (all threads): d0 = d1 = [4*tid, 4*tid+1, 4*tid+2, 4*tid+3]")
-    print("predicted probe_m8n16 p2: d0 = slot(t//4), d1 = slot(8 + t//4), each byte repeated x4")
-    print("predicted probe_m16n16t p2: d0 = slot(g), d1 = slot(g+8), d2 = slot(g+16), d3 = slot(g+24)")
+    # Measured on a B200 (2026-12-14): element v = nibble v (byte v//2, low then high - interleaved);
+    # the expansion is unsigned. m8n16.x2: 16 addresses (lanes 0-15), 16 bytes each; d0/d1 of thread
+    # t = nibbles 4(t%4)..+3 of the slot addressed by threads t/4 and 8+t/4. m16n16.x2.trans: one
+    # 16-byte row address per lane, matrix 0 = lanes 0-15, matrix 1 = lanes 16-31; (d0..d3) = the
+    # mma.m16n8k32 A fragment exactly (rows g, g+8 x cols 4tid..4tid+3 / 16+4tid..4tid+3).
+    print("B200-measured predictions: see the comment above selftest()")
 
 
 def run_probe(torch, _cuda, device, name, pattern):

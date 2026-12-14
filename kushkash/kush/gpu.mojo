@@ -1108,9 +1108,10 @@ def _imma_u8(a: SIMD[DType.uint32, 4], b0: UInt32, b1: UInt32, c: SIMD[DType.uin
 
 @always_inline
 def _tc8_dim[D: Int](c: Int, v: Int) -> Int:
-    """Physical dim of value v (0..15) of chunk c (8 code bytes: low nibbles = dims 8c..8c+7,
-    high nibbles = dims D/2+8c..D/2+8c+7)."""
-    return 8 * c + v if v < 8 else D // 2 + 8 * c + v - 8
+    """Physical dim of value v (0..15) of chunk c (8 code bytes). The hardware expands the nibbles
+    in memory order (byte v//2, low then high), so the values interleave low/high dims: probe dump
+    2026-12-14 (bench/tc8_ldsm_probe)."""
+    return 8 * c + v // 2 if v % 2 == 0 else D // 2 + 8 * c + v // 2
 
 
 @always_inline
@@ -1213,16 +1214,20 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         var mx = Float32(0)
         var kbs = Float32(0)
         comptime for c in range(CHUNKS):
-            # the lane's 4 dims of the chunk: 8c+4*(tid%2)..+3 (low half) or D/2+8c+4*(tid%2)..+3
-            # (high half); scalar loads (a 16-byte vector load at 8c+4 or 8c+68 would be misaligned
-            # and the latter over-reads past the scale arrays at the last chunk)
-            var dd = 8 * c + (D // 2 - 8 if tid >= 2 else 0) + 4 * (tid % 2)
-            comptime for j in range(4):
-                var qv = qsm[unsafe_offset=gq * D + dd + j]
-                var ks1 = ksp[unsafe_offset=dd + j]
-                var kb1 = kbp[unsafe_offset=dd + j]
-                mx = max(mx, abs(qv * Float32(ks1)))
-                kbs = qv.fma(Float32(kb1) - 8 * Float32(ks1), kbs)
+            # the lane's 4 dims of the chunk: values 4tid..4tid+3 = dims 8c+2tid..+1 and
+            # D/2+8c+2tid..+1 (interleaved nibble order), two 4-byte-aligned fp16 pairs each
+            var dd = 8 * c + 2 * tid
+            var ks2l = ksp.unsafe_load[width=2, alignment=4](dd)
+            var kb2l = kbp.unsafe_load[width=2, alignment=4](dd)
+            var ks2h = ksp.unsafe_load[width=2, alignment=4](D // 2 + dd)
+            var kb2h = kbp.unsafe_load[width=2, alignment=4](D // 2 + dd)
+            comptime for j in range(2):
+                var qvl = qsm[unsafe_offset=gq * D + dd + j]
+                var qvh = qsm[unsafe_offset=gq * D + D // 2 + dd + j]
+                mx = max(mx, abs(qvl * Float32(ks2l[j])))
+                mx = max(mx, abs(qvh * Float32(ks2h[j])))
+                kbs = qvl.fma(Float32(kb2l[j]) - 8 * Float32(ks2l[j]), kbs)
+                kbs = qvh.fma(Float32(kb2h[j]) - 8 * Float32(ks2h[j]), kbs)
         var mxq = _quad_max(mx)
         var inva = Float32(127) / mxq if mxq > 0 else Float32(0)
         kbs = _quad_sum(kbs)
@@ -1232,9 +1237,9 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             var a0b = UInt32(0)
             var a2b = UInt32(0)
             comptime for half in range(2):
-                var dd = 8 * (2 * p + half) + (D // 2 - 8 if tid >= 2 else 0) + 4 * (tid % 2)
                 comptime for j in range(4):
-                    var q8c = _cvt_s8(qsm[unsafe_offset=gq * D + dd + j] * Float32(ksp[unsafe_offset=dd + j]) * inva) if hv else UInt8(0)
+                    var dd = _tc8_dim[D](2 * p + half, 4 * tid + j)
+                    var q8c = _cvt_s8(qsm[unsafe_offset=gq * D + dd] * Float32(ksp[unsafe_offset=dd]) * inva) if hv else UInt8(0)
                     comptime if half == 0:
                         a0b = a0b | (UInt32(q8c) << UInt32(8 * j))
                     else:
@@ -1313,10 +1318,11 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         var y1 = warp.shuffle_idx(pf[unsafe_offset=1], UInt32(lb))
         var b0 = ((x0 >> sh) & 0xFFFF) | (((x1 >> sh) & 0xFFFF) << 16)
         var b1 = ((y0 >> sh) & 0xFFFF) | (((y1 >> sh) & 0xFFFF) << 16)
-        # PV: one ldm + IMMA per chunk; o += beta * C (fp32, rescale-safe)
+        # PV: one ldm + IMMA per chunk; o += beta * C (fp32, rescale-safe). m16n16.x2 takes one
+        # 16-byte row address per lane (matrix 0 = lanes 0-15, matrix 1 = lanes 16-31), so lane L
+        # addresses token L's row.
         comptime for c in range(CHUNKS):
-            var lt = lane & 15
-            var a4 = _ldm_b16x4t(vp.unsafe_offset(c * PLANE + (2 * (lt & 7) + 16 * Int(lt >= 8)) * 16))
+            var a4 = _ldm_b16x4t(vp.unsafe_offset(c * PLANE + lane * 16))
             var c4u = _imma_u8(SIMD[DType.uint32, 4](a4[0], a4[1], a4[2], a4[3]), b0, b1,
                                SIMD[DType.uint32, 4](0, 0, 0, 0))
             comptime for j in range(4):
@@ -1357,12 +1363,12 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             var wa = ewt[unsafe_offset=(tid * 2) * P + t] if tid * 2 < G else Float32(0)
             var wb = ewt[unsafe_offset=(tid * 2 + 1) * P + t] if tid * 2 + 1 < G else Float32(0)
             comptime for mt in range(D // 32):
-                # o[(2mt)*4 + 0..1] = dims 16mt+g (value g, chunk 2mt), heads 2tid / 2tid+1
-                # o[(2mt+1)*4 + 0..1] = dims 16mt+g+8, o[(2mt)*4 + 2..3] = dims 64+16mt+g, etc.
-                var v0 = _vdeq[D, BITS](trec, t, mt * 16 + g)
-                var v1 = _vdeq[D, BITS](trec, t, mt * 16 + g + 8)
-                var v2 = _vdeq[D, BITS](trec, t, D // 2 + mt * 16 + g)
-                var v3 = _vdeq[D, BITS](trec, t, D // 2 + mt * 16 + g + 8)
+                # o[(2mt)*4 + 0..1] = chunk 2mt value g, heads 2tid / 2tid+1; +2..3 = value g+8;
+                # o[(2mt+1)*4 + ..] = chunk 2mt+1 (the chunk/value order of _tc8_dim)
+                var v0 = _vdeq[D, BITS](trec, t, _tc8_dim[D](2 * mt, g))
+                var v1 = _vdeq[D, BITS](trec, t, _tc8_dim[D](2 * mt + 1, g))
+                var v2 = _vdeq[D, BITS](trec, t, _tc8_dim[D](2 * mt, g + 8))
+                var v3 = _vdeq[D, BITS](trec, t, _tc8_dim[D](2 * mt + 1, g + 8))
                 o[unsafe_offset=2 * mt * 4 + 0] += wa * v0
                 o[unsafe_offset=2 * mt * 4 + 1] += wb * v0
                 o[unsafe_offset=(2 * mt + 1) * 4 + 0] += wa * v1
