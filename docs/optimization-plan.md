@@ -547,13 +547,12 @@ address per lane. See the corrected docs/sm-arch-decode.md.
 - `tests/test_build_cpu.py`: tc8 dispatch, smem-fit and PTX-emission gates (379 passed).
 
 Known gaps (measured round, in order):
-1. The instruction count is ~6.3 thread instr/byte, not the calculated 3.0-3.5: the
-   two-pass per-page Q quantize (alpha max + pack) is ~300 of the 932. The planned
-   single-pass form (products in registers) and the scale staging are the remaining
-   budget; do them with the B200 probe, not statically.
-2. D=128 sits at 130 regs (3 CTAs/SM at 128 threads; the target is <=128 / 4 CTAs).
-3. No cp.async scale staging and no tile double-buffering yet (single-buffered pages;
-   the load latency is exposed) - Phase 3.
+1. The Q quantize is single-pass (products stashed in registers) and the scale block
+   rides cp.async; D=128 loop 928 instr at 137 regs / 0 spills (was 1053 / 136). The
+   remaining instruction budget: the quantize math itself (~250) and the pack path.
+2. D=128 sits at 137 regs (3 CTAs/SM at 128 threads; the target is <=128 / 4 CTAs).
+3. No tile double-buffering yet (single-buffered pages; the code-load latency is
+   exposed) - Phase 3.
 4. QK A rows 8-15 stay zero (16/G row utilization) - accepted, not an instruction lever.
 5. Runtime gates still pending: correctness vs the fp16 path, ppl/GSM8K, B200 probe
    loads >= 80% of copy, and the tc8-vs-tc comparison on RTX PRO 6000 if ever dispatched.

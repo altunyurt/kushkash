@@ -1223,9 +1223,12 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
         kpg += 1
 
         # per-head Q int8 scale alpha = mx / 127 over |q*sm*ks| and the corrected K bias dot
-        # (b_k' = b_k - 8*s_k): one pass over this lane's D/4 dims, quad-reduced
+        # (b_k' = b_k - 8*s_k): one pass over this lane's D/4 dims, quad-reduced; the q*sm*ks
+        # products are stashed (comptime-indexed, so they stay in registers) and the quantize
+        # pass below reuses them instead of reloading qsm and ks
         var mx = Float32(0)
         var kbs = Float32(0)
+        var qp = stack_allocation[D // 4, Float32]()   # q*sm*ks per lane dim, in value order
         comptime for c in range(CHUNKS):
             # the lane's 4 dims of the chunk: values 4tid..4tid+3 = dims 8c+2tid..+1 and
             # D/2+8c+2tid..+1 (interleaved nibble order), two 4-byte-aligned fp16 pairs each
@@ -1237,10 +1240,14 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             comptime for j in range(2):
                 var qvl = qsm[unsafe_offset=gq * D + dd + j]
                 var qvh = qsm[unsafe_offset=gq * D + D // 2 + dd + j]
-                mx = max(mx, abs(qvl * Float32(ks2l[j])))
-                mx = max(mx, abs(qvh * Float32(ks2h[j])))
+                var pl = qvl * Float32(ks2l[j])
+                var ph = qvh * Float32(ks2h[j])
+                mx = max(mx, abs(pl))
+                mx = max(mx, abs(ph))
                 kbs = qvl.fma(Float32(kb2l[j]) - 8 * Float32(ks2l[j]), kbs)
                 kbs = qvh.fma(Float32(kb2h[j]) - 8 * Float32(ks2h[j]), kbs)
+                qp[unsafe_offset=c * 4 + 2 * j] = pl      # values 4tid+2j (even) and 4tid+2j+1 (odd)
+                qp[unsafe_offset=c * 4 + 2 * j + 1] = ph
         var mxq = _quad_max(mx)
         var inva = Float32(127) / mxq if mxq > 0 else Float32(0)
         kbs = _quad_sum(kbs)
@@ -1251,8 +1258,7 @@ def kush_decode_tc8[D: Int, BITS: Int, G: Int, NW: Int, IN: DType](
             var a2b = UInt32(0)
             comptime for half in range(2):
                 comptime for j in range(4):
-                    var dd = _tc8_dim[D](2 * p + half, 4 * tid + j)
-                    var q8c = _cvt_s8(qsm[unsafe_offset=gq * D + dd] * Float32(ksp[unsafe_offset=dd]) * inva) if hv else UInt8(0)
+                    var q8c = _cvt_s8(qp[unsafe_offset=(2 * p + half) * 4 + j] * inva) if hv else UInt8(0)
                     comptime if half == 0:
                         a0b = a0b | (UInt32(q8c) << UInt32(8 * j))
                     else:
